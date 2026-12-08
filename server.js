@@ -107,15 +107,10 @@ function cacheUser(user) {
   if (index < 0) users.push(user); else users[index] = user;
   return user;
 }
-function mkUser(email, pw, role, credits, demo) {
+function mkUser(email, pw, role, credits) {
   const salt = crypto.randomBytes(8).toString('hex');
-  const u = { id: 'u' + crypto.randomBytes(5).toString('hex'), email: email.toLowerCase(), role, salt, hash: hashPw(pw, salt), credits, status: 'active', apiIds: [], demo: !!demo, created: Date.now() };
+  const u = { id: 'u' + crypto.randomBytes(5).toString('hex'), email: email.toLowerCase(), role, salt, hash: hashPw(pw, salt), credits, status: 'active', apiIds: [], demo: false, created: Date.now() };
   users.push(u); return u;
-}
-if (!SUPABASE_ENABLED && !users.length) {
-  mkUser('admin@demo.com', E.DEMO_ADMIN_PASSWORD || 'Admin@12345', 'admin', 0);
-  mkUser('user@demo.com', E.DEMO_USER_PASSWORD || 'Demo@12345', 'user', 5000, true);
-  persist();
 }
 const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
 const mac = p => crypto.createHmac('sha256', SECRET).update(p).digest('base64url');
@@ -223,10 +218,10 @@ app.get('/api/state', auth, asyncRoute(async (req, res) => {
   if (SUPABASE_ENABLED) {
     const { data, error } = await supabaseAdmin.from('user_data').select('state').eq('user_id', req.user.id).maybeSingle();
     if (error) return res.status(503).json({ error: `Could not load saved user data: ${error.message}` });
-    return res.json({ state: data?.state ?? null, demo: req.user.demo });
+    return res.json({ state: data?.state ?? null });
   }
   const f = stateFile(req.user.id);
-  res.json(fs.existsSync(f) ? { state: JSON.parse(fs.readFileSync(f)) } : { state: null, demo: req.user.demo });
+  res.json(fs.existsSync(f) ? { state: JSON.parse(fs.readFileSync(f)) } : { state: null });
 }));
 app.put('/api/state', auth, asyncRoute(async (req, res) => {
   const { user, credits, banner, chan, ...rest } = req.body || {};
@@ -941,7 +936,7 @@ app.get('/api/whatsapp/templates', auth, async (req, res) => {
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
-app.get('/api/auth/config', (_req, res) => res.json({ supabase: SUPABASE_ENABLED, demoLogin: !SUPABASE_ENABLED }));
+app.get('/api/auth/config', (_req, res) => res.json({ supabase: SUPABASE_ENABLED }));
 app.get('/admin', (_q, res) => res.sendFile(path.join(__dir, 'public', 'admin.html')));
 
 app.use(express.static(path.join(__dir, 'public')));

@@ -2,7 +2,7 @@
 
 ## Run
 Node 18+, `npm install`, copy `.env.example` to `.env`, set SESSION_SECRET and PUBLIC_URL, `npm start`.
-User panel `/`, admin panel `/admin.html`. Local-mode demo logins: user@demo.com / Demo@12345, admin@demo.com / Admin@12345.
+User panel: `https://msgpro.online/`. Admin panel: `https://msgpro.online/admin.html`.
 Existing data in `data/` is kept on upgrade. New files are created automatically.
 
 ## Supabase authentication and user data (optional)
@@ -31,10 +31,10 @@ Credentials are encrypted with SESSION_SECRET. Never change it after saving APIs
 ## 2. Webhooks (each API page shows its own URL; must be public HTTPS)
 | Provider | URL | Provider-side setup |
 |---|---|---|
-| Meta WhatsApp | `https://YOUR_DOMAIN/webhooks/meta/<apiId>` | App Dashboard > WhatsApp > Configuration: paste URL and your verify token, subscribe to `messages`. Enter the Meta App Secret on the API (required, used for X-Hub-Signature-256). |
-| Twilio SMS / WhatsApp | `https://YOUR_DOMAIN/webhooks/twilio/<apiId>` | Number > "A message comes in" (HTTP POST). Status callbacks are set automatically on every send. Signature uses the API's auth token. PUBLIC_URL must exactly match your public address. |
-| Vonage | `https://YOUR_DOMAIN/webhooks/vonage/<apiId>?token=SECRET` | Dashboard > SMS settings: set inbound and delivery-receipt URLs. SECRET = the webhook token on the API. |
-| Custom | `https://YOUR_DOMAIN/webhooks/custom/<apiId>` | Send header `X-Webhook-Secret` (or `?token=`). Map sender, text, id and status JSON paths on the API. |
+| Meta WhatsApp | `https://msgpro.online/webhooks/meta/<apiId>` | App Dashboard > WhatsApp > Configuration: paste URL and your verify token, subscribe to `messages`. Enter the Meta App Secret on the API (required, used for X-Hub-Signature-256). |
+| Twilio SMS / WhatsApp | `https://msgpro.online/webhooks/twilio/<apiId>` | Number > "A message comes in" (HTTP POST). Status callbacks are set automatically on every send. Signature uses the API's auth token. `PUBLIC_URL` must exactly match your public address. |
+| Vonage | `https://msgpro.online/webhooks/vonage/<apiId>?token=SECRET` | Dashboard > SMS settings: set inbound and delivery-receipt URLs. `SECRET` = the webhook token on the API. |
+| Custom | `https://msgpro.online/webhooks/custom/<apiId>` | Send header `X-Webhook-Secret` (or `?token=`). Map sender, text, id and status JSON paths on the API. |
 Infobip and Textbelt are send-only in this version.
 
 ## 3. Behaviour
