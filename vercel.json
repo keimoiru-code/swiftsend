@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://swiftreach-msgpro-api-20261209.onrender.com/api/:path*"
+    },
+    {
+      "source": "/healthz",
+      "destination": "https://swiftreach-msgpro-api-20261209.onrender.com/healthz"
+    },
+    {
+      "source": "/webhooks/:path*",
+      "destination": "https://swiftreach-msgpro-api-20261209.onrender.com/webhooks/:path*"
+    }
+  ]
+}

@@ -5,6 +5,17 @@ Node 18+, `npm install`, copy `.env.example` to `.env`, set SESSION_SECRET and P
 User panel: `https://msgpro.online/`. Admin panel: `https://msgpro.online/admin.html`.
 Existing data in `data/` is kept on upgrade. New files are created automatically.
 
+## Production deployment (Vercel + Render)
+
+Vercel serves the static panels; `vercel.json` proxies API, health, and webhook requests to the persistent Express service declared in `render.yaml`.
+
+1. In Render, create a Blueprint from this repository's `main` branch and approve the paid web service and 1 GB persistent disk.
+2. Enter `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and `SUPABASE_SECRET_KEY` directly in Render when prompted. Never commit or paste the secret key into chat. Render generates `SESSION_SECRET` and sets `PUBLIC_URL`.
+3. Push the updated `vercel.json` to `main` so Vercel deploys the API rewrites. The Render service name in `render.yaml` must remain in sync with the rewrite destination.
+4. Verify `https://www.msgpro.online/healthz` returns `{"ok":true}` and `https://www.msgpro.online/api/auth/config` reports Supabase enabled.
+
+The Render disk starts empty. The ignored local `data/` directory, including provider API settings and logs, is not transferred; add provider APIs again in the admin panel after deployment. Supabase accounts and saved user data remain in Supabase.
+
 ## Supabase authentication and user data (optional)
 
 The app uses local JSON authentication and user storage if all three Supabase variables are blank. Configure all three together; partial configuration stops startup with an error. Supabase mode uses Supabase Auth for accounts and sessions, and Postgres for profiles, credits, contacts, campaigns, and automation rules. The service-role key is used only by the server; never add it to browser code.
