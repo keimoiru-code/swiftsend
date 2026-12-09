@@ -43,7 +43,7 @@ fs.mkdirSync(DATA, { recursive: true });
 const load = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(DATA, f))); } catch { return d; } };
 const optouts = new Set(load('optouts.json', []));
 const log = load('log.json', []);
-const apis = load('apis.json', []);
+const apis = SUPABASE_ENABLED ? [] : load('apis.json', []);
 const msgs = load('messages.json', []), convs = load('convs.json', {}), events = load('events.json', []), audits = load('audit.json', []);
 const seen = new Set(load('seen.json', [])), inflight = new Set();
 const jobs = new Map(load('jobs.json', []).map(j => [j.id, j]));
@@ -51,7 +51,7 @@ const persist = () => {
   fs.writeFileSync(path.join(DATA, 'optouts.json'), JSON.stringify([...optouts]));
   fs.writeFileSync(path.join(DATA, 'log.json'), JSON.stringify(log.slice(-20000)));
   if (!SUPABASE_ENABLED) fs.writeFileSync(path.join(DATA, 'users.json'), JSON.stringify(users));
-  fs.writeFileSync(path.join(DATA, 'apis.json'), JSON.stringify(apis));
+  if (!SUPABASE_ENABLED) fs.writeFileSync(path.join(DATA, 'apis.json'), JSON.stringify(apis));
   fs.writeFileSync(path.join(DATA, 'messages.json'), JSON.stringify(msgs));
   fs.writeFileSync(path.join(DATA, 'convs.json'), JSON.stringify(convs));
   fs.writeFileSync(path.join(DATA, 'events.json'), JSON.stringify(events));
@@ -112,8 +112,10 @@ if (IS_VERCEL) {
   app.use((req, res, next) => {
     const path = req.path;
     const accountEndpoint = path === '/api/admin/users' || /^\/api\/admin\/users\/[^/]+$/.test(path);
+    const apiRegistryEndpoint = path === '/api/admin/api-schema' || path === '/api/admin/apis' ||
+      /^\/api\/admin\/apis\/[^/]+$/.test(path) || /^\/api\/admin\/apis\/[^/]+\/(check|templates)$/.test(path);
     const supabaseEndpoint = path.startsWith('/api/auth/') || path === '/api/state' ||
-      path === '/api/rules' || path === '/api/health' || accountEndpoint;
+    path === '/api/rules' || path === '/api/health' || accountEndpoint || apiRegistryEndpoint;
     if ((path.startsWith('/api/') && !supabaseEndpoint) || path.startsWith('/webhooks/'))
       return res.status(503).json({ error: 'This feature needs persistent storage or a background worker and is not enabled on Vercel Hobby yet.' });
     if (!supabaseInitialization) supabaseInitialization = refreshSupabaseUsers();
@@ -279,6 +281,41 @@ const SCHEMA = {
 const EK = crypto.scryptSync(SECRET, 'swiftreach-apis', 32);
 const encObj = o => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', EK, iv); const d = Buffer.concat([c.update(JSON.stringify(o)), c.final()]); return [iv, c.getAuthTag(), d].map(x => x.toString('base64')).join('.'); };
 const decObj = t => { const [iv, tag, d] = t.split('.').map(x => Buffer.from(x, 'base64')); const c = crypto.createDecipheriv('aes-256-gcm', EK, iv); c.setAuthTag(tag); return JSON.parse(Buffer.concat([c.update(d), c.final()]).toString()); };
+function apiRegistryError(error, action) {
+  const missingTable = error.code === 'PGRST205' || error.code === '42P01' ||
+    /platform_apis.*does not exist/i.test(error.message || '');
+  const detail = missingTable
+    ? 'Apply supabase/migrations/20261209000100_provider_api_registry.sql in the Supabase SQL Editor'
+    : error.message || 'Unknown Supabase error';
+  return Object.assign(new Error(`Could not ${action} provider API registry: ${detail}`), { status: 503, apiRegistryError: true });
+}
+async function refreshSupabaseApis() {
+  if (!SUPABASE_ENABLED) return;
+  const rows = [];
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await supabaseAdmin.from('platform_apis')
+      .select('id,type,provider,name,enabled,cfg,created')
+      .order('created', { ascending: true }).range(offset, offset + 999);
+    if (error) throw apiRegistryError(error, 'load');
+    rows.push(...data);
+    if (data.length < 1000) break;
+  }
+  apis.splice(0, apis.length, ...rows.map(row => ({
+    id: row.id, type: row.type, provider: row.provider, name: row.name,
+    enabled: row.enabled, cfg: row.cfg, created: Number(row.created) || Date.now()
+  })));
+}
+async function saveSupabaseApi(api) {
+  const { error } = await supabaseAdmin.from('platform_apis').upsert({
+    id: api.id, type: api.type, provider: api.provider, name: api.name,
+    enabled: api.enabled, cfg: api.cfg, created: api.created
+  }, { onConflict: 'id' });
+  if (error) throw apiRegistryError(error, 'save');
+}
+async function deleteSupabaseApi(id) {
+  const { error } = await supabaseAdmin.from('platform_apis').delete().eq('id', id);
+  if (error) throw apiRegistryError(error, 'delete');
+}
 const cfgOf = a => decObj(a.cfg);
 const maskApi = a => {
   const sc = SCHEMA[a.type][a.provider] || [], c = cfgOf(a), fields = {}, secretsSet = {};
@@ -877,38 +914,63 @@ app.put('/api/admin/settings', adminOnly, (req, res) => {
   settings.ratePerSec = Math.min(50, Math.max(1, Number(b.ratePerSec) || 5)); settings.banner = String(b.banner || '').slice(0, 300); persist(); res.json(settings);
 });
 app.get('/api/admin/api-schema', adminOnly, (_q, res) => res.json(SCHEMA));
-app.get('/api/admin/apis', adminOnly, (_q, res) => res.json(apis.map(maskApi)));
-app.post('/api/admin/apis', adminOnly, (req, res) => {
-  const { type, provider, name, config } = req.body || {}, c = cleanCfg(type, provider, config);
+app.get('/api/admin/apis', adminOnly, asyncRoute(async (_q, res) => {
+  if (SUPABASE_ENABLED) {
+    await refreshSupabaseUsers();
+    await refreshSupabaseApis();
+  }
+  res.json(apis.map(maskApi));
+}));
+app.post('/api/admin/apis', adminOnly, asyncRoute(async (req, res) => {
+  const { id: requestedId, type, provider, name, config } = req.body || {}, c = cleanCfg(type, provider, config);
   if (!c) return res.status(400).json({ error: 'Unknown API type or provider' });
   if (!String(name || '').trim()) return res.status(400).json({ error: 'Give the API a name' });
+  if (requestedId && !/^a[a-z0-9_-]{1,63}$/i.test(String(requestedId))) return res.status(400).json({ error: 'Invalid API ID' });
   if (provider === 'custom' && !String(config?.providerName || '').trim()) return res.status(400).json({ error: 'Enter a provider name for Others' });
   if (provider === 'zernio' && !String(config?.accountId || '').trim()) return res.status(400).json({ error: 'Enter the Zernio sender account ID' });
   if (provider === 'zernio' && !String(config?.apiKey || E.ZERNIO_API_KEY || '').trim()) return res.status(400).json({ error: 'Enter a Zernio API key or set ZERNIO_API_KEY in .env' });
-  const a = { id: 'a' + crypto.randomBytes(5).toString('hex'), type, provider, name: name.trim().slice(0, 60), enabled: true, cfg: encObj(c), created: Date.now() };
-  apis.push(a); persist(); res.json(maskApi(a));
-});
-app.patch('/api/admin/apis/:id', adminOnly, (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
+  const id = requestedId ? String(requestedId) : 'a' + crypto.randomBytes(5).toString('hex');
+  if (apis.some(api => api.id === id)) return res.status(409).json({ error: 'An API with this ID already exists' });
+  const a = { id, type, provider, name: name.trim().slice(0, 60), enabled: true, cfg: encObj(c), created: Date.now() };
+  if (SUPABASE_ENABLED) await saveSupabaseApi(a);
+  apis.push(a);
+  if (!SUPABASE_ENABLED) persist();
+  res.json(maskApi(a));
+}));
+app.patch('/api/admin/apis/:id', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   const a = apis.find(x => x.id === req.params.id); if (!a) return res.status(404).json({ error: 'Not found' });
   const { name, enabled, config } = req.body || {};
   const c = config ? cleanCfg(a.type, a.provider, config, cfgOf(a)) : null;
   if (config && !c) return res.status(400).json({ error: 'Unknown API type or provider' });
   if (a.provider === 'zernio' && c && !c.accountId) return res.status(400).json({ error: 'Enter the Zernio sender account ID' });
   if (a.provider === 'zernio' && c && !String(c.apiKey || E.ZERNIO_API_KEY || '').trim()) return res.status(400).json({ error: 'Enter a Zernio API key or set ZERNIO_API_KEY in .env' });
-  if (name && String(name).trim()) a.name = String(name).trim().slice(0, 60);
-  if (typeof enabled === 'boolean') a.enabled = enabled;
-  if (c) a.cfg = encObj(c);
-  persist(); res.json(maskApi(a));
-});
+  const updated = { ...a };
+  if (name && String(name).trim()) updated.name = String(name).trim().slice(0, 60);
+  if (typeof enabled === 'boolean') updated.enabled = enabled;
+  if (c) updated.cfg = encObj(c);
+  if (SUPABASE_ENABLED) await saveSupabaseApi(updated);
+  Object.assign(a, updated);
+  if (!SUPABASE_ENABLED) persist();
+  res.json(maskApi(a));
+}));
 app.delete('/api/admin/apis/:id', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) {
+    await refreshSupabaseUsers();
+    await refreshSupabaseApis();
+  }
   const i = apis.findIndex(x => x.id === req.params.id); if (i < 0) return res.status(404).json({ error: 'Not found' });
   const updatedUsers = users.filter(user => (user.apiIds || []).includes(req.params.id)).map(user => ({ ...user, apiIds: user.apiIds.filter(id => id !== req.params.id) }));
   if (SUPABASE_ENABLED && updatedUsers.length) {
     const { error } = await supabaseAdmin.from('profiles').upsert(updatedUsers.map(profileToRow), { onConflict: 'id' });
     if (error) return res.status(503).json({ error: `Could not update user API assignments: ${error.message}` });
   }
+  if (SUPABASE_ENABLED) await deleteSupabaseApi(req.params.id);
   updatedUsers.forEach(updated => cacheUser(updated));
-  apis.splice(i, 1); persist(); res.json({ ok: true });
+  apis.splice(i, 1);
+  if (!SUPABASE_ENABLED) persist();
+  res.json({ ok: true });
 }));
 app.post('/api/admin/apis/:id/test', adminOnly, async (req, res) => {
   const a = apis.find(x => x.id === req.params.id); if (!a) return res.status(404).json({ error: 'Not found' });
@@ -948,16 +1010,18 @@ async function checkApi(a) {
   if (a.provider === 'textbelt') { const j = await get(`https://textbelt.com/quota/${encodeURIComponent(c.key || 'textbelt')}`); return `Textbelt quota remaining: ${j.quotaRemaining}`; }
   return 'Custom APIs have no standard connection check. Use Send test.';
 }
-app.post('/api/admin/apis/:id/check', adminOnly, async (req, res) => {
+app.post('/api/admin/apis/:id/check', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   const a = apis.find(x => x.id === req.params.id); if (!a) return res.status(404).json({ error: 'Not found' });
   try { res.json({ ok: true, detail: await checkApi(a) }); } catch (e) { res.status(502).json({ error: e.message }); }
-});
-app.get('/api/admin/apis/:id/templates', adminOnly, async (req, res) => {
+}));
+app.get('/api/admin/apis/:id/templates', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   const a = apis.find(x => x.id === req.params.id);
   if (!a || a.type !== 'whatsapp') return res.status(404).json({ error: 'WhatsApp API not found' });
   try { res.json({ templates: await getWhatsAppTemplates(a) }); }
   catch (e) { res.status(502).json({ error: e.message }); }
-});
+}));
 app.get('/api/whatsapp/templates', auth, async (req, res) => {
   const api = mineOf(req.user, 'whatsapp')[0];
   if (!api) return res.status(400).json({ error: 'No WhatsApp API is assigned to your account. Ask your administrator.' });
@@ -972,7 +1036,8 @@ app.use(express.static(path.join(__dir, 'public')));
 app.use((error, _req, res, next) => {
   console.error('Request failed:', error.message);
   if (res.headersSent) return next(error);
-  res.status(500).json({ error: 'Request failed unexpectedly' });
+  const isApiRegistryError = error.apiRegistryError === true;
+  res.status(isApiRegistryError ? 503 : 500).json({ error: isApiRegistryError ? error.message : 'Request failed unexpectedly' });
 });
 async function startServer() {
   if (SUPABASE_ENABLED) {

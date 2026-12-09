@@ -11,10 +11,10 @@ The Express app is exported from `server.js` for Vercel's Node.js function runti
 
 1. In Vercel, import this GitHub repository, or update the existing Vercel project connected to it. Set **Framework Preset** to **Express** under Project Settings > Build and Deployment, keep the root directory at the repository root, and do not override the output directory. If the domain is already attached to the existing project, update that project rather than creating a second project for the same domain.
 2. In Vercel project settings > Environment Variables, add `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `SESSION_SECRET` (unique random text, at least 32 characters), and `PUBLIC_URL` (the exact HTTPS origin assigned to the project, such as `https://www.msgpro.online`). Keep `SUPABASE_SECRET_KEY` server-only; never commit it or put it in browser variables. Vercel sets `NODE_ENV=production`.
-3. Use the existing Supabase project with the app's tables and administrator profile. If the schema has not been applied to that project, run `supabase/migrations/20261208000000_user_auth_and_data.sql` in its SQL Editor first.
+3. Use the existing Supabase project with the app's tables and administrator profile. Run both SQL files in `supabase/migrations/` in order in its SQL Editor before deploying.
 4. Deploy from Vercel, or push to the connected GitHub branch to trigger deployment. Check `/healthz` for `{"ok":true}` and `/api/auth/config` for `"supabase":true`. Then test regular user signup/sign-in and the existing administrator sign-in.
 
-On Vercel, Supabase Auth, profiles, credits, and the existing Supabase-backed user state/rules are persistent. This auth-first deployment does **not** enable messaging operations: provider settings, message history, inbox, opt-outs, webhooks, and jobs currently depend on JSON files, and scheduled delivery/retries depend on a long-running worker. Vercel's temporary `/tmp` storage and function lifetime cannot provide that durability, so dependent API routes return `503` rather than claiming success. Complete a separate Supabase storage and worker migration before using this deployment to send messages.
+On Vercel, Supabase Auth, profiles, user state/rules, and the encrypted provider API registry are persistent. Admins can add, edit, list, check connections for, and refresh approved WhatsApp templates for configured SMS and WhatsApp providers. Message history, inbox, opt-outs, webhooks, and scheduled jobs still need persistent storage or a long-running worker; send/test and related messaging routes remain unavailable on Vercel Hobby.
 
 ## Supabase authentication and user data (optional)
 
@@ -22,7 +22,7 @@ The app uses local JSON authentication and user storage if all three Supabase va
 
 This project is Express, not Next.js: use `.env` and the variable names below. Map `NEXT_PUBLIC_SUPABASE_URL` to `SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` to `SUPABASE_PUBLISHABLE_KEY`. The app also requires the server-only `SUPABASE_SECRET_KEY` for admin operations. Do not add Next.js `page.tsx`, `@supabase/ssr`, or middleware files; this app uses its existing server-side refresh-token flow.
 
-1. Create a Supabase project and run `supabase/migrations/20261208000000_user_auth_and_data.sql` in the Supabase SQL Editor.
+1. Create a Supabase project and run both migrations in `supabase/migrations/` in the Supabase SQL Editor, in filename order.
 2. Create the first account in Supabase Authentication > Users. In the SQL Editor, promote that account to the administrator role:
    ```sql
    update public.profiles
@@ -32,7 +32,7 @@ This project is Express, not Next.js: use `.env` and the variable names below. M
 3. Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`, then set `SUPABASE_SECRET_KEY` from the Supabase dashboard directly in your local `.env`; do not share or commit the secret. Legacy `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` names are also accepted.
 4. Restart the server. It checks Supabase profile access at startup and logs whether Supabase or local mode is active. Admin-created accounts are confirmed by the server; public signup follows the project's email-confirmation setting. Configure SMTP in Supabase if production email confirmation is enabled.
 
-With Supabase enabled, the server stores per-user profiles, app state, and automation rules in Postgres. Provider credentials and operational message/job/webhook logs remain in the existing server-side encrypted JSON store. Existing local accounts and state files are retained but are not automatically imported into Supabase; back them up before switching modes, then create Supabase accounts and reassign APIs from the admin panel.
+With Supabase enabled, the server stores per-user profiles, app state, automation rules, and the provider API registry in Postgres. Provider credentials in `platform_apis.cfg` are encrypted with `SESSION_SECRET` before storage; only the server-side service role can access the table. Operational message/job/webhook logs remain in the existing server-side store. Existing local accounts and state files are retained but are not automatically imported into Supabase; back them up before switching modes, then create Supabase accounts and reassign APIs from the admin panel.
 
 ## 1. Add providers (admin panel, SMS APIs / WhatsApp APIs pages)
 Add as many as you need: Meta WhatsApp Cloud, Twilio (SMS + WhatsApp), Vonage, Infobip, Textbelt, or Custom HTTP.
