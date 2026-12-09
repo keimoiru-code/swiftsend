@@ -3,6 +3,7 @@ import Zernio from '@zernio/node';
 import { createClient } from '@supabase/supabase-js';
 import fs from 'fs';
 import crypto from 'crypto';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -14,6 +15,7 @@ if (fs.existsSync(path.join(__dir, '.env'))) {
   }
 }
 const E = process.env;
+const IS_VERCEL = E.VERCEL === '1' || E.VERCEL === 'true';
 if (E.NODE_ENV === 'production' && (!E.PUBLIC_URL || !/^https:\/\//i.test(E.PUBLIC_URL)))
   throw new Error('Set PUBLIC_URL to the deployed HTTPS origin in production');
 const supabaseConfig = {
@@ -25,6 +27,8 @@ const hasSupabaseConfig = Object.values(supabaseConfig).some(Boolean);
 if (hasSupabaseConfig && Object.values(supabaseConfig).some(value => !value))
   throw new Error('Set SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY together (legacy SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are also accepted), or leave all three unset');
 const SUPABASE_ENABLED = hasSupabaseConfig;
+if (IS_VERCEL && !SUPABASE_ENABLED)
+  throw new Error('Vercel deployments require SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY');
 const supabaseAuth = SUPABASE_ENABLED ? createClient(supabaseConfig.url, supabaseConfig.anonKey, { auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false } }) : null;
 const supabaseAdmin = SUPABASE_ENABLED ? createClient(supabaseConfig.url, supabaseConfig.serviceRoleKey, { auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false } }) : null;
 const app = express();
@@ -34,7 +38,8 @@ app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody =
 app.use(express.urlencoded({ extended: false }));
 
 // ---- tiny JSON store for opt-outs and message log ----
-const DATA = path.join(__dir, 'data'); fs.mkdirSync(DATA, { recursive: true });
+const DATA = IS_VERCEL ? path.join(os.tmpdir(), 'swiftreach-data') : path.join(__dir, 'data');
+fs.mkdirSync(DATA, { recursive: true });
 const load = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(DATA, f))); } catch { return d; } };
 const optouts = new Set(load('optouts.json', []));
 const log = load('log.json', []);
@@ -102,6 +107,22 @@ async function refreshSupabaseUsers() {
   }
   users.splice(0, users.length, ...rows.map(profileFromRow));
 }
+let supabaseInitialization;
+if (IS_VERCEL) {
+  app.use((req, res, next) => {
+    const path = req.path;
+    const accountEndpoint = path === '/api/admin/users' || /^\/api\/admin\/users\/[^/]+$/.test(path);
+    const supabaseEndpoint = path.startsWith('/api/auth/') || path === '/api/state' ||
+      path === '/api/rules' || path === '/api/health' || accountEndpoint;
+    if ((path.startsWith('/api/') && !supabaseEndpoint) || path.startsWith('/webhooks/'))
+      return res.status(503).json({ error: 'This feature needs persistent storage or a background worker and is not enabled on Vercel Hobby yet.' });
+    if (!supabaseInitialization) supabaseInitialization = refreshSupabaseUsers();
+    supabaseInitialization.then(() => next(), error => {
+      supabaseInitialization = null;
+      next(error);
+    });
+  });
+}
 function cacheUser(user) {
   const index = users.findIndex(existing => existing.id === user.id);
   if (index < 0) users.push(user); else users[index] = user;
@@ -144,7 +165,8 @@ const need = role => async (req, res, next) => {
   req.user = user; next();
 };
 const auth = need('user'), adminOnly = need('admin');
-const fails = new Map(); setInterval(() => fails.clear(), 15 * 60e3);
+const fails = new Map();
+if (!IS_VERCEL) setInterval(() => fails.clear(), 15 * 60e3);
 const pub = u => ({ id: u.id, email: u.email, role: u.role, status: u.status, credits: u.credits, created: u.created, apiIds: u.apiIds || [] });
 
 app.post('/api/auth/login', asyncRoute(async (req, res) => {
@@ -679,7 +701,7 @@ async function retryEvent(e) {
   catch (x) { e.error = x.message; e.nextAt = Date.now() + 60000 * 2 ** e.attempts; }
   persist();
 }
-setInterval(async () => { for (const e of events) if (e.status === 'failed' && e.ev && e.attempts < 5 && e.nextAt <= Date.now()) await retryEvent(e); }, 20000);
+if (!IS_VERCEL) setInterval(async () => { for (const e of events) if (e.status === 'failed' && e.ev && e.attempts < 5 && e.nextAt <= Date.now()) await retryEvent(e); }, 20000);
 const reject = (api, provider, res, why, code) => { logEvent(api, provider, 'rejected', { error: why }); res.sendStatus(code); };
 const hookApi = (req, provider) => apis.find(a => a.id === req.params.id && a.provider === (provider || req.params.provider) && a.enabled);
 
@@ -958,7 +980,10 @@ async function startServer() {
   }, 10000);
   app.listen(E.PORT || 3000, () => console.log('SwiftReach running on port ' + (E.PORT || 3000)));
 }
-startServer().catch(error => {
-  console.error('Startup failed:', error.message);
-  process.exit(1);
-});
+export default app;
+if (!IS_VERCEL) {
+  startServer().catch(error => {
+    console.error('Startup failed:', error.message);
+    process.exit(1);
+  });
+}

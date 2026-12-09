@@ -5,16 +5,16 @@ Node 18+, `npm install`, copy `.env.example` to `.env`, set SESSION_SECRET and P
 User panel: `https://msgpro.online/`. Admin panel: `https://msgpro.online/admin.html`.
 Existing data in `data/` is kept on upgrade. New files are created automatically.
 
-## Production deployment (Vercel + Render)
+## Deploy to Vercel Hobby (authentication first)
 
-Vercel serves the static panels; `vercel.json` proxies API, health, and webhook requests to the persistent Express service declared in `render.yaml`.
+The Express app is exported from `server.js` for Vercel's Node.js function runtime. No Render service or rewrite configuration is used.
 
-1. In Render, create a Blueprint from this repository's `main` branch and approve the paid web service and 1 GB persistent disk.
-2. Enter `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and `SUPABASE_SECRET_KEY` directly in Render when prompted. Never commit or paste the secret key into chat. Render generates `SESSION_SECRET` and sets `PUBLIC_URL`.
-3. Push the updated `vercel.json` to `main` so Vercel deploys the API rewrites. The Render service name in `render.yaml` must remain in sync with the rewrite destination.
-4. Verify `https://www.msgpro.online/healthz` returns `{"ok":true}` and `https://www.msgpro.online/api/auth/config` reports Supabase enabled.
+1. In Vercel, import this GitHub repository, or update the existing Vercel project connected to it. Keep the project root at the repository root and use the default install/build settings. If the domain is already attached to the existing project, update that project rather than creating a second project for the same domain.
+2. In Vercel project settings > Environment Variables, add `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `SESSION_SECRET` (unique random text, at least 32 characters), and `PUBLIC_URL` (the exact HTTPS origin assigned to the project, such as `https://www.msgpro.online`). Keep `SUPABASE_SECRET_KEY` server-only; never commit it or put it in browser variables. Vercel sets `NODE_ENV=production`.
+3. Use the existing Supabase project with the app's tables and administrator profile. If the schema has not been applied to that project, run `supabase/migrations/20261208000000_user_auth_and_data.sql` in its SQL Editor first.
+4. Deploy from Vercel, or push to the connected GitHub branch to trigger deployment. Check `/healthz` for `{"ok":true}` and `/api/auth/config` for `"supabase":true`. Then test regular user signup/sign-in and the existing administrator sign-in.
 
-The Render disk starts empty. The ignored local `data/` directory, including provider API settings and logs, is not transferred; add provider APIs again in the admin panel after deployment. Supabase accounts and saved user data remain in Supabase.
+On Vercel, Supabase Auth, profiles, credits, and the existing Supabase-backed user state/rules are persistent. This auth-first deployment does **not** enable messaging operations: provider settings, message history, inbox, opt-outs, webhooks, and jobs currently depend on JSON files, and scheduled delivery/retries depend on a long-running worker. Vercel's temporary `/tmp` storage and function lifetime cannot provide that durability, so dependent API routes return `503` rather than claiming success. Complete a separate Supabase storage and worker migration before using this deployment to send messages.
 
 ## Supabase authentication and user data (optional)
 
@@ -54,10 +54,6 @@ Infobip and Textbelt are send-only in this version.
 - Queue: campaigns persist, can be scheduled, paused, resumed and cancelled (unsent credits refunded), resume after restart, run at the platform rate limit, and retry temporary failures 3 times.
 - Webhooks: invalid signatures are rejected, duplicates are ignored, failed events retry automatically (5 attempts) or by hand in Admin > Webhooks & logs. The admin audit log records every admin change.
 
-## Deploy
-Use a Node 18+ host with HTTPS and a persistent disk mounted at the app's `data/` directory. This app still stores encrypted provider credentials, message history, jobs, opt-outs, and webhook logs on disk even when Supabase is enabled.
+## Local production deployment
 
-- Install with `npm ci` and start with `npm start`. The host must provide its assigned `PORT`.
-- Set `NODE_ENV=production`, `PUBLIC_URL` to the exact public HTTPS origin, and a unique `SESSION_SECRET` of at least 32 characters. Keep this secret stable across restarts because it protects saved API credentials.
-- Configure all three Supabase variables from [.env.example](./.env.example), and apply the [database migration](./supabase/migrations/20261208000000_user_auth_and_data.sql) before starting in Supabase mode.
-- Never upload `.env` or local `data/` to GitHub. `.gitignore` excludes both. Use the `/healthz` endpoint for the host's health check.
+For a long-running non-Vercel host, use Node 18+ with HTTPS and a persistent disk mounted at the app's `data/` directory. Install with `npm ci` and start with `npm start`. Set `NODE_ENV=production`, `PUBLIC_URL` to the exact public HTTPS origin, and a unique `SESSION_SECRET` of at least 32 characters. Configure all three Supabase variables from [.env.example](./.env.example) and apply the [database migration](./supabase/migrations/20261208000000_user_auth_and_data.sql). Never upload `.env` or local `data/` to GitHub.
