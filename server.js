@@ -813,7 +813,10 @@ app.get('/api/admin/stats', adminOnly, (_q, res) => {
     sms: count(l => l.st === 'sent' && l.ch === 'sms'), whatsapp: count(l => l.st === 'sent' && l.ch === 'whatsapp'),
     perUser: us.map(u => ({ email: u.email, sent: count(l => l.userId === u.id && l.st === 'sent'), failed: count(l => l.userId === u.id && l.st === 'failed') })) });
 });
-app.get('/api/admin/users', adminOnly, (_q, res) => res.json(users.map(u => ({ ...pub(u), sent: count(l => l.userId === u.id && l.st === 'sent') }))));
+app.get('/api/admin/users', adminOnly, asyncRoute(async (_q, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseUsers();
+  res.json(users.map(u => ({ ...pub(u), sent: count(l => l.userId === u.id && l.st === 'sent') })));
+}));
 app.post('/api/admin/users', adminOnly, asyncRoute(async (req, res) => {
   const { email = '', password = '', role = 'user', credits = 0 } = req.body || {};
   if (!/^\S+@\S+\.\S+$/.test(email) || password.length < 8) return res.status(400).json({ error: 'Valid email and an 8+ character password are required' });
@@ -848,11 +851,15 @@ app.patch('/api/admin/users/:id', adminOnly, asyncRoute(async (req, res) => {
   persist(); res.json(pub(u));
 }));
 app.delete('/api/admin/users/:id', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseUsers();
   if (req.params.id === req.user.id) return res.status(400).json({ error: 'You cannot delete your own account' });
   const i = users.findIndex(x => x.id === req.params.id); if (i < 0) return res.status(404).json({ error: 'Not found' });
   if (SUPABASE_ENABLED) {
     const { error } = await supabaseAdmin.auth.admin.deleteUser(req.params.id);
-    if (error) return res.status(502).json({ error: `Could not delete user: ${error.message}` });
+    if (error && !error.message.toLowerCase().includes('user not found'))
+      return res.status(502).json({ error: `Could not delete user: ${error.message}` });
+    const { error: profileError } = await supabaseAdmin.from('profiles').delete().eq('id', req.params.id);
+    if (profileError) return res.status(503).json({ error: `Could not delete user profile: ${profileError.message}` });
   }
   users.splice(i, 1);
   try { fs.unlinkSync(stateFile(req.params.id)); } catch {}
