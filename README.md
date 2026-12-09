@@ -14,7 +14,7 @@ The Express app is exported from `server.js` for Vercel's Node.js function runti
 3. Use the existing Supabase project with the app's tables and administrator profile. Run both SQL files in `supabase/migrations/` in order in its SQL Editor before deploying.
 4. Deploy from Vercel, or push to the connected GitHub branch to trigger deployment. Check `/healthz` for `{"ok":true}` and `/api/auth/config` for `"supabase":true`. Then test regular user signup/sign-in and the existing administrator sign-in.
 
-On Vercel, Supabase Auth, profiles, user state/rules, and the encrypted provider API registry are persistent. Admins can add, edit, list, check connections for, and refresh approved WhatsApp templates for configured SMS and WhatsApp providers. Message history, inbox, opt-outs, webhooks, and scheduled jobs still need persistent storage or a long-running worker; send/test and related messaging routes remain unavailable on Vercel Hobby.
+On Vercel, Supabase Auth, profiles, user state/rules, and the encrypted provider API registry are persistent. Admins can add, edit, list, check connections for, and refresh approved WhatsApp templates for configured SMS and WhatsApp providers. Admins can assign multiple APIs to one user or add APIs to several users at once; users can choose among their assigned active APIs when composing messages. Message history, inbox, opt-outs, webhooks, and scheduled jobs still need persistent storage or a long-running worker; send/test and related messaging routes remain unavailable on Vercel Hobby.
 
 ## Supabase authentication and user data (optional)
 

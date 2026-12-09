@@ -114,8 +114,9 @@ if (IS_VERCEL) {
     const accountEndpoint = path === '/api/admin/users' || /^\/api\/admin\/users\/[^/]+$/.test(path);
     const apiRegistryEndpoint = path === '/api/admin/api-schema' || path === '/api/admin/apis' ||
       /^\/api\/admin\/apis\/[^/]+$/.test(path) || /^\/api\/admin\/apis\/[^/]+\/(check|templates)$/.test(path);
+    const userApiEndpoint = path === '/api/my/apis' || path === '/api/whatsapp/templates';
     const supabaseEndpoint = path.startsWith('/api/auth/') || path === '/api/state' ||
-    path === '/api/rules' || path === '/api/health' || accountEndpoint || apiRegistryEndpoint;
+    path === '/api/rules' || path === '/api/health' || accountEndpoint || apiRegistryEndpoint || userApiEndpoint;
     if ((path.startsWith('/api/') && !supabaseEndpoint) || path.startsWith('/webhooks/'))
       return res.status(503).json({ error: 'This feature needs persistent storage or a background worker and is not enabled on Vercel Hobby yet.' });
     if (!supabaseInitialization) supabaseInitialization = refreshSupabaseUsers();
@@ -547,15 +548,26 @@ async function runJob(job) {
   job.running = false; persist();
 }
 
-app.get('/api/health', auth, (req, res) => {
+app.get('/api/health', auth, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   res.json({ ok: true, email: req.user.email, credits: req.user.credits, banner: settings.banner,
     sms: !!mineOf(req.user, 'sms').length, whatsapp: !!mineOf(req.user, 'whatsapp').length });
-});
+}));
+app.get('/api/my/apis', auth, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
+  const assigned = type => mineOf(req.user, type).map(api => ({
+    id: api.id, type: api.type, provider: api.provider, name: api.name
+  }));
+  res.json({ sms: assigned('sms'), whatsapp: assigned('whatsapp') });
+}));
 
 app.post('/api/send', auth, asyncRoute(async (req, res) => {
-  const { channels, recipients, body, template: requestedTemplate, templateValues: requestedTemplateValues, mediaUrl } = req.body || {};
+  const { channels, recipients, body, apiIds: requestedApiIds = {}, template: requestedTemplate, templateValues: requestedTemplateValues, mediaUrl } = req.body || {};
   if (!Array.isArray(channels) || !channels.length || !channels.every(c => ['sms', 'whatsapp'].includes(c)))
     return res.status(400).json({ error: 'channels must be sms and/or whatsapp' });
+  if (!requestedApiIds || typeof requestedApiIds !== 'object' || Array.isArray(requestedApiIds))
+    return res.status(400).json({ error: 'apiIds must map each channel to an assigned API ID' });
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   if (!body && !requestedTemplate) return res.status(400).json({ error: 'Message body is required' });
   const seen2 = new Set(); let skipped = 0;
   const list = (recipients || []).map(r => ({ name: r.name, phone: norm(r.phone), consent: r.consent }))
@@ -563,7 +575,13 @@ app.post('/api/send', auth, asyncRoute(async (req, res) => {
   if (!list.length) return res.status(400).json({ error: 'No eligible opted-in recipients', skipped });
   const apiIds = {};
   for (const ch of channels) {
-    const a = mineOf(req.user, ch)[0];
+    const available = mineOf(req.user, ch);
+    const requestedId = requestedApiIds[ch];
+    if (requestedId !== undefined && typeof requestedId !== 'string')
+      return res.status(400).json({ error: `Invalid selected ${ch === 'sms' ? 'SMS' : 'WhatsApp'} API` });
+    const a = requestedId ? available.find(api => api.id === requestedId) : available[0];
+    if (requestedId && !a)
+      return res.status(403).json({ error: `The selected ${ch === 'sms' ? 'SMS' : 'WhatsApp'} API is not assigned to your account` });
     if (!a) return res.status(400).json({ error: `No ${ch === 'sms' ? 'SMS' : 'WhatsApp'} API is assigned to your account. Ask your administrator.` });
     apiIds[ch] = a.id;
   }
@@ -874,17 +892,32 @@ app.post('/api/admin/users', adminOnly, asyncRoute(async (req, res) => {
   persist(); res.json(pub(user));
 }));
 app.patch('/api/admin/users/:id', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) {
+    await refreshSupabaseUsers();
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'apiIds')) await refreshSupabaseApis();
+  }
   const u = users.find(x => x.id === req.params.id); if (!u) return res.status(404).json({ error: 'Not found' });
   const { status, addCredits, password, apiIds } = req.body || {};
   if (password && password.length < 8) return res.status(400).json({ error: 'Password needs 8+ characters' });
+  let assignedApiIds;
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'apiIds')) {
+    if (!Array.isArray(apiIds) || apiIds.some(id => typeof id !== 'string'))
+      return res.status(400).json({ error: 'apiIds must be an array of API IDs' });
+    assignedApiIds = [...new Set(apiIds)];
+    if (assignedApiIds.some(id => !apis.some(api => api.id === id)))
+      return res.status(400).json({ error: 'One or more selected APIs are no longer available. Refresh the API list and try again.' });
+  }
   if (status) { if (u.id === req.user.id) return res.status(400).json({ error: 'You cannot suspend your own account' }); u.status = status === 'suspended' ? 'suspended' : 'active'; }
   if (addCredits) u.credits = Math.max(0, u.credits + Number(addCredits));
-  if (Array.isArray(apiIds)) u.apiIds = apiIds.filter(id => apis.some(a => a.id === id));
+  if (assignedApiIds) u.apiIds = assignedApiIds;
   if (password && SUPABASE_ENABLED) {
     const { error } = await supabaseAdmin.auth.admin.updateUserById(u.id, { password });
     if (error) return res.status(502).json({ error: `Could not reset password: ${error.message}` });
   } else if (password) { u.salt = crypto.randomBytes(8).toString('hex'); u.hash = hashPw(password, u.salt); }
-  if (SUPABASE_ENABLED) await saveUserProfile(u);
+  if (SUPABASE_ENABLED) {
+    try { await saveUserProfile(u); }
+    catch (error) { return res.status(503).json({ error: error.message }); }
+  }
   persist(); res.json(pub(u));
 }));
 app.delete('/api/admin/users/:id', adminOnly, asyncRoute(async (req, res) => {
@@ -1022,12 +1055,17 @@ app.get('/api/admin/apis/:id/templates', adminOnly, asyncRoute(async (req, res) 
   try { res.json({ templates: await getWhatsAppTemplates(a) }); }
   catch (e) { res.status(502).json({ error: e.message }); }
 }));
-app.get('/api/whatsapp/templates', auth, async (req, res) => {
-  const api = mineOf(req.user, 'whatsapp')[0];
+app.get('/api/whatsapp/templates', auth, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
+  const available = mineOf(req.user, 'whatsapp');
+  const requestedId = req.query.apiId;
+  if (requestedId && typeof requestedId !== 'string') return res.status(400).json({ error: 'Invalid WhatsApp API ID' });
+  const api = requestedId ? available.find(item => item.id === requestedId) : available[0];
+  if (requestedId && !api) return res.status(403).json({ error: 'The selected WhatsApp API is not assigned to your account' });
   if (!api) return res.status(400).json({ error: 'No WhatsApp API is assigned to your account. Ask your administrator.' });
   try { res.json({ templates: await getWhatsAppTemplates(api) }); }
   catch (e) { res.status(502).json({ error: e.message }); }
-});
+}));
 app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
 app.get('/api/auth/config', (_req, res) => res.json({ supabase: SUPABASE_ENABLED }));
 app.get('/admin', (_q, res) => res.sendFile(path.join(__dir, 'public', 'admin.html')));
