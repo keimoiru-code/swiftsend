@@ -16,6 +16,9 @@ if (fs.existsSync(path.join(__dir, '.env'))) {
 }
 const E = process.env;
 const IS_VERCEL = E.VERCEL === '1' || E.VERCEL === 'true';
+const WORKER_SECRET = String(E.SWIFTREACH_WORKER_SECRET || '').trim();
+if (E.NODE_ENV === 'production' && WORKER_SECRET && WORKER_SECRET.length < 32)
+  throw new Error('SWIFTREACH_WORKER_SECRET must be at least 32 characters in production');
 if (E.NODE_ENV === 'production' && (!E.PUBLIC_URL || !/^https:\/\//i.test(E.PUBLIC_URL)))
   throw new Error('Set PUBLIC_URL to the deployed HTTPS origin in production');
 const supabaseConfig = {
@@ -48,6 +51,7 @@ const msgs = load('messages.json', []), convs = load('convs.json', {}), events =
 const seen = new Set(load('seen.json', [])), inflight = new Set();
 const jobs = new Map(load('jobs.json', []).map(j => [j.id, j]));
 const persist = () => {
+  if (SUPABASE_ENABLED) return;
   fs.writeFileSync(path.join(DATA, 'optouts.json'), JSON.stringify([...optouts]));
   fs.writeFileSync(path.join(DATA, 'log.json'), JSON.stringify(log.slice(-20000)));
   if (!SUPABASE_ENABLED) fs.writeFileSync(path.join(DATA, 'users.json'), JSON.stringify(users));
@@ -72,6 +76,260 @@ if (!SECRET) { const f = path.join(DATA, 'secret.txt'); SECRET = fs.existsSync(f
 const users = load('users.json', []);
 const settings = { signupOpen: true, defaultCredits: 100, ratePerSec: Number(E.RATE_PER_SEC) || 5, banner: '', ...load('settings.json', {}) };
 const routes = load('routes.json', {}); // phone -> user who last messaged it (routes replies)
+async function refreshSupabaseSettings() {
+  if (!SUPABASE_ENABLED) return;
+  const { data, error } = await supabaseAdmin.from('swiftreach_runtime_settings')
+    .select('settings').eq('singleton', true).maybeSingle();
+  if (error) throw new Error(`Could not load platform settings: ${error.message}`);
+  if (!data) {
+    const { error: saveError } = await supabaseAdmin.from('swiftreach_runtime_settings')
+      .upsert({ singleton: true, settings }, { onConflict: 'singleton', ignoreDuplicates: true });
+    if (saveError) throw new Error(`Could not initialize platform settings: ${saveError.message}`);
+    return refreshSupabaseSettings();
+  }
+  Object.assign(settings, data.settings || {});
+}
+async function saveSupabaseSettings() {
+  const { error } = await supabaseAdmin.from('swiftreach_runtime_settings')
+    .upsert({ singleton: true, settings, updated_at: new Date().toISOString() }, { onConflict: 'singleton' });
+  if (error) throw new Error(`Could not save platform settings: ${error.message}`);
+}
+async function isOptedOut(phone) {
+  if (!SUPABASE_ENABLED) return optouts.has(phone);
+  const { data, error } = await supabaseAdmin.from('swiftreach_optouts')
+    .select('phone').eq('phone', phone).maybeSingle();
+  if (error) throw new Error(`Could not check the opt-out list: ${error.message}`);
+  return !!data;
+}
+async function addOptout(phone) {
+  if (SUPABASE_ENABLED) {
+    const { error } = await supabaseAdmin.from('swiftreach_optouts').upsert({ phone }, { onConflict: 'phone' });
+    if (error) throw new Error(`Could not save the opt-out: ${error.message}`);
+  }
+  optouts.add(phone);
+}
+async function removeOptout(phone) {
+  if (SUPABASE_ENABLED) {
+    const { error } = await supabaseAdmin.from('swiftreach_optouts').delete().eq('phone', phone);
+    if (error) throw new Error(`Could not remove the opt-out: ${error.message}`);
+  }
+  optouts.delete(phone);
+}
+async function saveRoute(phone, userId) {
+  routes[phone] = userId;
+  if (!SUPABASE_ENABLED) return;
+  const { error } = await supabaseAdmin.from('swiftreach_routes')
+    .upsert({ phone, user_id: userId, updated_at: new Date().toISOString() }, { onConflict: 'phone' });
+  if (error) throw new Error(`Could not save message routing: ${error.message}`);
+}
+async function routeOwner(phone) {
+  if (!SUPABASE_ENABLED) return routes[phone];
+  const { data, error } = await supabaseAdmin.from('swiftreach_routes')
+    .select('user_id').eq('phone', phone).maybeSingle();
+  if (error) throw new Error(`Could not load message routing: ${error.message}`);
+  return data?.user_id;
+}
+const messageRow = message => ({
+  id: message.id, ts: message.ts, user_id: message.userId, api_id: message.apiId || null,
+  channel: message.channel, phone: message.phone, direction: message.dir, text: message.text || '',
+  media_url: message.mediaUrl || null, provider_id: message.providerId || null, status: message.status,
+  error: message.error || null, job_id: message.job || null, auto: !!message.auto, agent: !!message.agent
+});
+const messageFromRow = row => ({
+  id: row.id, ts: Number(row.ts), userId: row.user_id, apiId: row.api_id, channel: row.channel,
+  phone: row.phone, dir: row.direction, text: row.text, mediaUrl: row.media_url,
+  providerId: row.provider_id, status: row.status, error: row.error, job: row.job_id,
+  auto: row.auto, agent: row.agent
+});
+async function saveMessage(message) {
+  if (!SUPABASE_ENABLED) { msgs.push(message); if (msgs.length > 100000) msgs.splice(0, 5000); return; }
+  const { error } = await supabaseAdmin.from('swiftreach_messages').upsert(messageRow(message), { onConflict: 'id' });
+  if (error) throw new Error(`Could not save message history: ${error.message}`);
+}
+async function findStoredMessage(apiId, providerId) {
+  if (!SUPABASE_ENABLED) return msgs.find(message => message.providerId === providerId && message.apiId === apiId);
+  const { data, error } = await supabaseAdmin.from('swiftreach_messages').select('*')
+    .eq('api_id', apiId).eq('provider_id', providerId).maybeSingle();
+  if (error) throw new Error(`Could not load message status: ${error.message}`);
+  return data ? messageFromRow(data) : null;
+}
+async function saveMessageStatus(apiId, providerId, status, errorMessage) {
+  if (!SUPABASE_ENABLED) return;
+  const update = { status };
+  if (errorMessage !== undefined) update.error = errorMessage || null;
+  const { error } = await supabaseAdmin.from('swiftreach_messages').update(update)
+    .eq('api_id', apiId).eq('provider_id', providerId);
+  if (error) throw new Error(`Could not update message status: ${error.message}`);
+}
+async function addLog(entry) {
+  log.push(entry);
+  if (!SUPABASE_ENABLED) return;
+  const { error } = await supabaseAdmin.from('swiftreach_logs').insert({
+    id: 'l' + crypto.randomBytes(8).toString('hex'), t: entry.t || Date.now(),
+    user_id: entry.userId || null, st: entry.st || '', ch: entry.ch || '', data: entry
+  });
+  if (error) throw new Error(`Could not save message activity: ${error.message}`);
+}
+async function saveConversation(userId, phone, channel, value) {
+  convs[ckey(userId, phone, channel)] = value;
+  if (!SUPABASE_ENABLED) return;
+  const { error } = await supabaseAdmin.from('swiftreach_conversations').upsert({
+    user_id: userId, phone, channel, handover: !!value.handover,
+    read_ts: Number(value.readTs) || 0, updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id,phone,channel' });
+  if (error) throw new Error(`Could not save conversation settings: ${error.message}`);
+}
+async function loadConversation(userId, phone, channel) {
+  const key = ckey(userId, phone, channel);
+  if (!SUPABASE_ENABLED) return convs[key] || (convs[key] = {});
+  const { data, error } = await supabaseAdmin.from('swiftreach_conversations').select('handover,read_ts')
+    .eq('user_id', userId).eq('phone', phone).eq('channel', channel).maybeSingle();
+  if (error) throw new Error(`Could not load conversation settings: ${error.message}`);
+  return convs[key] = data ? { handover: data.handover, readTs: Number(data.read_ts) || 0 } : {};
+}
+async function optedOutPhones(phones) {
+  if (!SUPABASE_ENABLED) return new Set(phones.filter(phone => optouts.has(phone)));
+  if (!phones.length) return new Set();
+  const { data, error } = await supabaseAdmin.from('swiftreach_optouts').select('phone').in('phone', phones);
+  if (error) throw new Error(`Could not check the opt-out list: ${error.message}`);
+  return new Set((data || []).map(row => row.phone));
+}
+async function addAudit(entry) {
+  audits.push(entry);
+  if (!SUPABASE_ENABLED) return;
+  const { error } = await supabaseAdmin.from('swiftreach_audit').insert({
+    id: 'a' + crypto.randomBytes(8).toString('hex'), t: entry.t, actor: entry.actor,
+    method: entry.method, path: entry.path, status: entry.status
+  });
+  if (error) throw new Error(`Could not save admin audit event: ${error.message}`);
+}
+const eventRow = event => ({
+  id: event.id, t: event.t, api_id: event.apiId || null, provider: event.provider,
+  status: event.status, attempts: event.attempts || 0, next_at: event.nextAt || null,
+  lease_token: event.leaseToken || null, lease_until: event.leaseUntil || null, data: event
+});
+const eventFromRow = row => ({ ...row.data, id: row.id, t: Number(row.t), apiId: row.api_id,
+  provider: row.provider, status: row.status, attempts: Number(row.attempts) || 0, nextAt: row.next_at,
+  leaseToken: row.lease_token, leaseUntil: row.lease_until });
+async function saveWebhookEvent(event) {
+  if (!SUPABASE_ENABLED) { events.push(event); return; }
+  const { error } = await supabaseAdmin.from('swiftreach_webhook_events').upsert(eventRow(event), { onConflict: 'id' });
+  if (error) throw new Error(`Could not save webhook event: ${error.message}`);
+}
+async function listWebhookEvents(limit = 300) {
+  if (!SUPABASE_ENABLED) return events.slice(-limit).reverse();
+  const { data, error } = await supabaseAdmin.from('swiftreach_webhook_events').select('*')
+    .order('t', { ascending: false }).limit(limit);
+  if (error) throw new Error(`Could not load webhook events: ${error.message}`);
+  return (data || []).map(eventFromRow);
+}
+async function enqueueWebhookEvent(api, provider, ev) {
+  const event = { id: 'e' + crypto.randomBytes(8).toString('hex'), t: Date.now(), apiId: api?.id,
+    apiName: api?.name, provider, status: 'queued', attempts: 0, nextAt: Date.now(), kind: ev.kind,
+    summary: `${ev.kind} ${ev.phone || ''} ${ev.status || String(ev.text || '').slice(0, 40)}`, ev };
+  await saveWebhookEvent(event);
+  return event;
+}
+async function recordWebhookEvents(api, provider, evs) {
+  if (SUPABASE_ENABLED) {
+    for (const ev of evs) await enqueueWebhookEvent(api, provider, ev);
+    return;
+  }
+  await runEvents(api, provider, evs);
+}
+async function loadStoredJob(id, userId) {
+  if (!SUPABASE_ENABLED) return jobs.get(id);
+  let query = supabaseAdmin.from('swiftreach_jobs').select('id,user_id,status,send_at,payload,created,updated').eq('id', id);
+  if (userId) query = query.eq('user_id', userId);
+  const { data, error } = await query.maybeSingle();
+  if (error) throw new Error(`Could not load message job: ${error.message}`);
+  return data ? { ...data.payload, id: data.id, userId: data.user_id, status: data.status,
+    sendAt: Number(data.send_at), created: Number(data.created), updated: Number(data.updated) } : null;
+}
+async function enqueueStoredJob(job, cost) {
+  const { data, error } = await supabaseAdmin.rpc('enqueue_swiftreach_job', {
+    p_job_id: job.id, p_user_id: job.userId, p_cost: cost, p_status: job.status,
+    p_send_at: job.sendAt || Date.now(), p_payload: job, p_created: Date.now()
+  });
+  if (error) {
+    if (error.message.includes('INSUFFICIENT_CREDITS')) return { insufficient: true };
+    throw new Error(`Could not queue message job: ${error.message}`);
+  }
+  return { credits: Number(data) };
+}
+async function actStoredJob(id, userId, action) {
+  const { data, error } = await supabaseAdmin.rpc('act_swiftreach_job', {
+    p_job_id: id, p_user_id: userId, p_action: action, p_now: Date.now()
+  });
+  if (error) throw new Error(`Could not update message job: ${error.message}`);
+  return Array.isArray(data) ? data[0] : data;
+}
+async function claimStoredJob() {
+  const { data, error } = await supabaseAdmin.rpc('claim_swiftreach_job', { p_now: Date.now(), p_lease_ms: 30000 });
+  if (error) throw new Error(`Could not claim a message job: ${error.message}`);
+  const row = Array.isArray(data) ? data[0] : data;
+  return row ? { id: row.job_id, token: row.token, status: row.job_status, job: row.job_payload } : null;
+}
+async function saveStoredJobProgress(job, token) {
+  const { data, error } = await supabaseAdmin.rpc('save_swiftreach_job_progress', {
+    p_job_id: job.id, p_token: token, p_payload: job, p_now: Date.now(), p_lease_ms: 30000
+  });
+  if (error) throw new Error(`Could not save message job progress: ${error.message}`);
+  return data;
+}
+async function releaseStoredJob(jobId, token) {
+  const { error } = await supabaseAdmin.rpc('release_swiftreach_job', {
+    p_job_id: jobId, p_token: token, p_now: Date.now()
+  });
+  if (error) throw new Error(`Could not release message job: ${error.message}`);
+}
+async function finishStoredJob(job, token) {
+  const { data, error } = await supabaseAdmin.rpc('finish_swiftreach_job', {
+    p_job_id: job.id, p_token: token, p_payload: job, p_now: Date.now()
+  });
+  if (error) throw new Error(`Could not finish message job: ${error.message}`);
+  return data;
+}
+async function refundStoredCredits(userId, amount) {
+  if (!amount) return;
+  const { error } = await supabaseAdmin.rpc('refund_swiftreach_credits', { p_user_id: userId, p_amount: amount });
+  if (error) throw new Error(`Could not refund message credits: ${error.message}`);
+}
+async function chargeStoredCredits(userId, amount) {
+  const { data, error } = await supabaseAdmin.rpc('charge_swiftreach_credits', { p_user_id: userId, p_amount: amount });
+  if (error) {
+    if (error.message.includes('INSUFFICIENT_CREDITS')) return null;
+    throw new Error(`Could not reserve message credits: ${error.message}`);
+  }
+  return Number(data);
+}
+async function hasInboundMessage(userId, phone) {
+  if (!SUPABASE_ENABLED) return msgs.some(message => message.userId === userId && message.phone === phone && message.dir === 'in');
+  const { data, error } = await supabaseAdmin.from('swiftreach_messages').select('id')
+    .eq('user_id', userId).eq('phone', phone).eq('direction', 'in').limit(1);
+  if (error) throw new Error(`Could not check message history: ${error.message}`);
+  return !!data?.length;
+}
+async function appendDedupeKey(key) {
+  if (!SUPABASE_ENABLED) {
+    if (seen.has(key) || inflight.has(key)) return false;
+    inflight.add(key);
+    return true;
+  }
+  const { error } = await supabaseAdmin.from('swiftreach_webhook_dedupes').insert({ event_key: key });
+  if (error?.code === '23505') return false;
+  if (error) throw new Error(`Could not record webhook event: ${error.message}`);
+  return true;
+}
+async function removeDedupeKey(key) {
+  if (!SUPABASE_ENABLED) { inflight.delete(key); return; }
+  const { error } = await supabaseAdmin.from('swiftreach_webhook_dedupes').delete().eq('event_key', key);
+  if (error) throw new Error(`Could not reset webhook event: ${error.message}`);
+}
+async function saveDedupeKey(key) {
+  inflight.delete(key);
+  if (!SUPABASE_ENABLED) seen.add(key);
+}
 const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex');
 if (E.NODE_ENV === 'production' && !SUPABASE_ENABLED &&
   (!users.length || users.some(user => user.demo || /@demo\.com$/i.test(user.email))))
@@ -111,19 +369,32 @@ let supabaseInitialization;
 if (IS_VERCEL) {
   app.use((req, res, next) => {
     const path = req.path;
+    if (!path.startsWith('/api/') && !path.startsWith('/webhooks/')) return next();
     const accountEndpoint = path === '/api/admin/users' || /^\/api\/admin\/users\/[^/]+$/.test(path);
     const apiRegistryEndpoint = path === '/api/admin/api-schema' || path === '/api/admin/apis' ||
       /^\/api\/admin\/apis\/[^/]+$/.test(path) || /^\/api\/admin\/apis\/[^/]+\/(check|templates)$/.test(path);
     const userApiEndpoint = path === '/api/my/apis' || path === '/api/whatsapp/templates';
+    const operationalEndpoint = path === '/api/send' || path === '/api/test' || path === '/api/log' ||
+      path === '/api/inbox' || /^\/api\/inbox\/(thread|reply|conv)$/.test(path) ||
+      /^\/api\/jobs\/[^/]+(?:\/(?:pause|resume|cancel))?$/.test(path) ||
+      path === '/api/admin/stats' || path === '/api/admin/log' || /^\/api\/admin\/optouts(?:\/[^/]+)?$/.test(path) ||
+      path === '/api/admin/settings' || path === '/api/admin/events' || /^\/api\/admin\/events\/[^/]+\/retry$/.test(path) ||
+      path === '/api/admin/audit' || path === '/api/internal/process-queue';
+    const webhookEndpoint = path.startsWith('/webhooks/');
     const supabaseEndpoint = path.startsWith('/api/auth/') || path === '/api/state' ||
-    path === '/api/rules' || path === '/api/health' || accountEndpoint || apiRegistryEndpoint || userApiEndpoint;
+    path === '/api/rules' || path === '/api/health' || accountEndpoint || apiRegistryEndpoint ||
+    userApiEndpoint || operationalEndpoint || webhookEndpoint;
     if ((path.startsWith('/api/') && !supabaseEndpoint) || path.startsWith('/webhooks/'))
-      return res.status(503).json({ error: 'This feature needs persistent storage or a background worker and is not enabled on Vercel Hobby yet.' });
+      return res.status(503).json({ error: 'This feature is not enabled on this deployment.' });
     if (!supabaseInitialization) supabaseInitialization = refreshSupabaseUsers();
-    supabaseInitialization.then(() => next(), error => {
+    supabaseInitialization.then(async () => {
+      await refreshSupabaseSettings();
+      if (webhookEndpoint) await refreshSupabaseApis();
+      next();
+    }, error => {
       supabaseInitialization = null;
       next(error);
-    });
+    }).catch(next);
   });
 }
 function cacheUser(user) {
@@ -515,7 +786,7 @@ async function getWhatsAppTemplates(api) {
 // ---- background queue: persistent, scheduled, rate-limited, with retries ----
 const nap = ms => new Promise(r => setTimeout(r, ms));
 const transient = m => /timeout|ECONN|ETIMEDOUT|fetch failed|429|rate limit|\b5\d\d\b|temporar/i.test(m);
-const rec = m => { const x = { id: 'm' + crypto.randomBytes(6).toString('hex'), ts: Date.now(), ...m }; msgs.push(x); if (msgs.length > 100000) msgs.splice(0, 5000); return x; };
+const rec = async m => { const x = { id: 'm' + crypto.randomBytes(6).toString('hex'), ts: Date.now(), ...m }; await saveMessage(x); return x; };
 async function deliver(ch, c, text, job) {
   const api = apis.find(a => a.id === job.apiIds[ch]); if (!api || !api.enabled) throw new Error('The assigned API is unavailable or disabled');
   for (let i = 0; ; i++) {
@@ -533,12 +804,12 @@ async function runJob(job) {
     for (const ch of job.channels) {
       try {
         const id = await deliver(ch, c, text, job); job[ch].sent++;
-        rec({ userId: job.userId, apiId: job.apiIds[ch], channel: ch, phone: c.phone, dir: 'out', text, status: 'sent', providerId: id, job: job.id });
-        log.push({ t: Date.now(), to: c.phone, ch, id, st: 'sent', job: job.id, userId: job.userId, apiId: job.apiIds[ch] });
+        await rec({ userId: job.userId, apiId: job.apiIds[ch], channel: ch, phone: c.phone, dir: 'out', text, status: 'sent', providerId: id, job: job.id });
+        await addLog({ t: Date.now(), to: c.phone, ch, id, st: 'sent', job: job.id, userId: job.userId, apiId: job.apiIds[ch] });
       } catch (e) {
         job[ch].failed++; const o = users.find(x => x.id === job.userId); if (o) { o.credits += job.seg; try { await saveUserProfile(o); } catch (saveError) { console.error(saveError.message); } }
         job.errors.push(`${c.phone} (${ch}): ${e.message}`.slice(0, 200));
-        log.push({ t: Date.now(), to: c.phone, ch, st: 'failed', err: e.message, job: job.id, userId: job.userId, apiId: job.apiIds[ch] });
+        await addLog({ t: Date.now(), to: c.phone, ch, st: 'failed', err: e.message, job: job.id, userId: job.userId, apiId: job.apiIds[ch] });
       }
     }
     job.done++; if (job.done % 20 === 0) persist();
@@ -548,10 +819,82 @@ async function runJob(job) {
   job.running = false; persist();
 }
 
+async function processStoredJobClaim(claim, deadline) {
+  const job = { ...claim.job, id: claim.id, status: claim.status };
+  if (job.status === 'cancelling') {
+    await finishStoredJob(job, claim.token);
+    return;
+  }
+  try {
+    while (job.done < job.total && Date.now() < deadline) {
+      const currentStatus = await saveStoredJobProgress(job, claim.token);
+      if (!currentStatus) return;
+      if (currentStatus !== 'running') {
+        if (currentStatus === 'cancelling') await finishStoredJob(job, claim.token);
+        else await releaseStoredJob(job.id, claim.token);
+        return;
+      }
+      const recipient = job.recipients[job.done];
+      const channelIndex = Number(job.channelIndex) || 0;
+      if (channelIndex >= job.channels.length) {
+        job.done++;
+        job.channelIndex = 0;
+        const status = await saveStoredJobProgress(job, claim.token);
+        if (status !== 'running') {
+          if (status === 'cancelling') await finishStoredJob(job, claim.token);
+          else if (status) await releaseStoredJob(job.id, claim.token);
+          return;
+        }
+        continue;
+      }
+      const channel = job.channels[channelIndex], text = job.body.replace(/\{name\}/gi, recipient.name || 'there');
+      let providerId, delivered = false;
+      try {
+        providerId = await deliver(channel, recipient, text, job);
+        delivered = true;
+      } catch (error) {
+        job[channel].failed++;
+        await refundStoredCredits(job.userId, job.seg);
+        job.errors.push(`${recipient.phone} (${channel}): ${error.message}`.slice(0, 200));
+        await addLog({ t: Date.now(), to: recipient.phone, ch: channel, st: 'failed',
+          err: error.message, job: job.id, userId: job.userId, apiId: job.apiIds[channel] });
+      }
+      if (delivered) {
+        job[channel].sent++;
+        await rec({ userId: job.userId, apiId: job.apiIds[channel], channel, phone: recipient.phone,
+          dir: 'out', text, status: 'sent', providerId, job: job.id });
+        await addLog({ t: Date.now(), to: recipient.phone, ch: channel, id: providerId,
+          st: 'sent', job: job.id, userId: job.userId, apiId: job.apiIds[channel] });
+      }
+      job.channelIndex = channelIndex + 1;
+      const status = await saveStoredJobProgress(job, claim.token);
+      if (status !== 'running') {
+        if (status === 'cancelling') await finishStoredJob(job, claim.token);
+        else if (status) await releaseStoredJob(job.id, claim.token);
+        return;
+      }
+      await nap(1000 / Math.max(1, settings.ratePerSec || 5));
+    }
+    if (job.done >= job.total || job.status === 'cancelling') await finishStoredJob(job, claim.token);
+    else await releaseStoredJob(job.id, claim.token);
+  } catch (error) {
+    await releaseStoredJob(job.id, claim.token);
+    throw error;
+  }
+}
+
 app.get('/api/health', auth, asyncRoute(async (req, res) => {
   if (SUPABASE_ENABLED) await refreshSupabaseApis();
   res.json({ ok: true, email: req.user.email, credits: req.user.credits, banner: settings.banner,
     sms: !!mineOf(req.user, 'sms').length, whatsapp: !!mineOf(req.user, 'whatsapp').length });
+}));
+app.post('/api/internal/process-queue', asyncRoute(async (req, res) => {
+  if (!SUPABASE_ENABLED) return res.status(503).json({ error: 'Persistent queue storage is unavailable' });
+  if (!WORKER_SECRET) return res.status(503).json({ error: 'SWIFTREACH_WORKER_SECRET is not configured' });
+  const supplied = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!eq(supplied, WORKER_SECRET)) return res.status(401).json({ error: 'Not authorized' });
+  const result = await processSupabaseQueue(Date.now() + 7000);
+  res.json({ ok: true, ...result });
 }));
 app.get('/api/my/apis', auth, asyncRoute(async (req, res) => {
   if (SUPABASE_ENABLED) await refreshSupabaseApis();
@@ -570,8 +913,9 @@ app.post('/api/send', auth, asyncRoute(async (req, res) => {
   if (SUPABASE_ENABLED) await refreshSupabaseApis();
   if (!body && !requestedTemplate) return res.status(400).json({ error: 'Message body is required' });
   const seen2 = new Set(); let skipped = 0;
-  const list = (recipients || []).map(r => ({ name: r.name, phone: norm(r.phone), consent: r.consent }))
-    .filter(r => { const ok = E164.test(r.phone) && r.consent === 'opted_in' && !optouts.has(r.phone) && !seen2.has(r.phone); seen2.add(r.phone); if (!ok) skipped++; return ok; });
+  const candidates = (recipients || []).map(r => ({ name: r.name, phone: norm(r.phone), consent: r.consent }));
+  const optedOut = await optedOutPhones(candidates.map(recipient => recipient.phone));
+  const list = candidates.filter(r => { const ok = E164.test(r.phone) && r.consent === 'opted_in' && !optedOut.has(r.phone) && !seen2.has(r.phone); seen2.add(r.phone); if (!ok) skipped++; return ok; });
   if (!list.length) return res.status(400).json({ error: 'No eligible opted-in recipients', skipped });
   const apiIds = {};
   for (const ch of channels) {
@@ -605,24 +949,36 @@ app.post('/api/send', auth, asyncRoute(async (req, res) => {
   if (req.body.sendAt && (!sendAt || sendAt < Date.now() - 60000)) return res.status(400).json({ error: 'Pick a future date and time' });
   const seg = Math.max(1, Math.ceil((body || '').length / 160)), cost = list.length * channels.length * seg;
   if (req.user.credits < cost) return res.status(402).json({ error: `Not enough credits: need ${cost}, you have ${req.user.credits}` });
-  req.user.credits -= cost;
-  try { await saveUserProfile(req.user); }
-  catch (e) { req.user.credits += cost; return res.status(503).json({ error: e.message }); }
-  list.forEach(r => { routes[r.phone] = req.user.id; });
   const id = 'j' + crypto.randomBytes(6).toString('hex'), later = sendAt > Date.now();
   const job = { id, userId: req.user.id, apiIds, seg, status: later ? 'scheduled' : 'running', sendAt, channels, recipients: list, body: body || '', template, templateValues, mediaUrl,
-    total: list.length, done: 0, skipped, errors: [], sms: { sent: 0, failed: 0 }, whatsapp: { sent: 0, failed: 0 } };
-  jobs.set(id, job); persist(); if (!later) runJob(job);
+    total: list.length, done: 0, channelIndex: 0, skipped, errors: [], sms: { sent: 0, failed: 0 }, whatsapp: { sent: 0, failed: 0 } };
+  if (SUPABASE_ENABLED) {
+    const queued = await enqueueStoredJob(job, cost);
+    if (queued.insufficient) return res.status(402).json({ error: `Not enough credits: need ${cost}, your balance changed. Refresh and try again.` });
+    req.user.credits = queued.credits;
+    cacheUser(req.user);
+  } else {
+    req.user.credits -= cost;
+    await saveUserProfile(req.user);
+    list.forEach(recipient => { routes[recipient.phone] = req.user.id; });
+    jobs.set(id, job); persist();
+    if (!later) runJob(job);
+  }
   res.json({ jobId: id, total: list.length, skipped, status: job.status });
 }));
-app.get('/api/jobs/:id', auth, (req, res) => {
-  const j = jobs.get(req.params.id); if (!j || j.userId !== req.user.id) return res.status(404).json({ error: 'Not found' });
+app.get('/api/jobs/:id', auth, asyncRoute(async (req, res) => {
+  const j = await loadStoredJob(req.params.id, req.user.id); if (!j) return res.status(404).json({ error: 'Not found' });
   const { recipients, apiIds, body, ...rest } = j; res.json(rest);
-});
+}));
 app.post('/api/jobs/:id/:action', auth, asyncRoute(async (req, res) => {
-  const j = jobs.get(req.params.id); if (!j || j.userId !== req.user.id) return res.status(404).json({ error: 'Not found' });
-  const m = { pause: 'paused', resume: 'running', cancel: 'cancelled' }[req.params.action];
+  const action = req.params.action, m = { pause: 'paused', resume: 'running', cancel: 'cancelled' }[action];
   if (!m) return res.status(400).json({ error: 'Unknown action' });
+  if (SUPABASE_ENABLED) {
+    const updated = await actStoredJob(req.params.id, req.user.id, action);
+    if (!updated) return res.status(404).json({ error: 'Not found' });
+    return res.json({ status: updated.job_status });
+  }
+  const j = jobs.get(req.params.id); if (!j || j.userId !== req.user.id) return res.status(404).json({ error: 'Not found' });
   if (['completed', 'cancelled'].includes(j.status)) return res.json({ status: j.status });
   if (m === 'cancelled') {
     const user = users.find(x => x.id === j.userId), refund = (j.total - j.done) * j.channels.length * j.seg;
@@ -637,20 +993,35 @@ app.post('/api/jobs/:id/:action', auth, asyncRoute(async (req, res) => {
 app.post('/api/test', auth, asyncRoute(async (req, res) => {
   const { channel, to, body } = req.body || {}; const p = norm(to);
   if (req.user.credits < 1) return res.status(402).json({ error: 'Not enough credits' });
-  if (optouts.has(p)) return res.status(400).json({ error: 'That number has opted out' });
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
+  if (await isOptedOut(p)) return res.status(400).json({ error: 'That number has opted out' });
   if (!E164.test(p)) return res.status(400).json({ error: 'Use international format, e.g. +14155550132' });
   const ch = channel === 'whatsapp' ? 'whatsapp' : 'sms', api = mineOf(req.user, ch)[0];
   if (!api) return res.status(400).json({ error: `No ${ch === 'sms' ? 'SMS' : 'WhatsApp'} API is assigned to your account` });
-  req.user.credits -= 1;
-  try {
+  if (SUPABASE_ENABLED) {
+    const remaining = await chargeStoredCredits(req.user.id, 1);
+    if (remaining === null) return res.status(402).json({ error: 'Not enough credits' });
+    req.user.credits = remaining;
+  } else {
+    req.user.credits -= 1;
     await saveUserProfile(req.user);
-  } catch (e) { req.user.credits += 1; return res.status(503).json({ error: e.message }); }
-  try {
-    const id = ch === 'sms' ? await sendSms(p, body || 'SwiftReach test', api) : await sendWa(p, { body: body || 'SwiftReach test' }, api);
-    routes[p] = req.user.id; log.push({ t: Date.now(), to: p, ch: channel, id, st: 'test', userId: req.user.id }); persist(); res.json({ ok: true, id });
-  } catch (e) { req.user.credits += 1; try { await saveUserProfile(req.user); } catch (saveError) { console.error(saveError.message); } res.status(502).json({ error: e.message }); }
+  }
+  let id;
+  try { id = ch === 'sms' ? await sendSms(p, body || 'SwiftReach test', api) : await sendWa(p, { body: body || 'SwiftReach test' }, api); }
+  catch (e) {
+    if (SUPABASE_ENABLED) await refundStoredCredits(req.user.id, 1);
+    else { req.user.credits += 1; await saveUserProfile(req.user); }
+    return res.status(502).json({ error: e.message });
+  }
+  await saveRoute(p, req.user.id); await addLog({ t: Date.now(), to: p, ch: channel, id, st: 'test', userId: req.user.id }); persist(); res.json({ ok: true, id });
 }));
-app.get('/api/log', auth, (req, res) => res.json(log.filter(l => l.userId === req.user.id).slice(-200).reverse()));
+app.get('/api/log', auth, asyncRoute(async (req, res) => {
+  if (!SUPABASE_ENABLED) return res.json(log.filter(entry => entry.userId === req.user.id).slice(-200).reverse());
+  const { data, error } = await supabaseAdmin.from('swiftreach_logs').select('data')
+    .eq('user_id', req.user.id).order('t', { ascending: false }).limit(200);
+  if (error) return res.status(503).json({ error: `Could not load message activity: ${error.message}` });
+  res.json((data || []).map(row => row.data));
+}));
 
 // ---- messaging core: delivery records, inbound processing, automation ----
 const STOP = /^\s*(stop|stopall|unsubscribe|cancel|end|quit)\s*$/i;
@@ -690,63 +1061,90 @@ async function unsubContact(uid, phone) {
     (st.contacts || []).forEach(c => { if (c.phone === phone && c.consent !== 'unsubscribed') { c.consent = 'unsubscribed'; c.source = 'STOP reply'; ch = true; } });
     if (ch) fs.writeFileSync(f, JSON.stringify(st)); } catch {}
 }
-const ownerOf = (api, phone) => {
-  const r = users.find(u => u.id === routes[phone] && u.role === 'user');
-  return r && (r.apiIds || []).includes(api.id) ? r : users.find(u => u.role === 'user' && u.status === 'active' && (u.apiIds || []).includes(api.id));
-};
+async function ownerOf(api, phone) {
+  const routeId = await routeOwner(phone);
+  const routed = routeId ? users.find(user => user.id === routeId) || (SUPABASE_ENABLED ? await getSupabaseProfile(routeId) : null) : null;
+  if (routed && routed.role === 'user' && routed.status === 'active' && (routed.apiIds || []).includes(api.id)) return routed;
+  if (!SUPABASE_ENABLED) return users.find(user => user.role === 'user' && user.status === 'active' && (user.apiIds || []).includes(api.id));
+  const { data, error } = await supabaseAdmin.from('profiles').select(profileColumns)
+    .eq('role', 'user').eq('status', 'active').contains('api_ids', [api.id])
+    .order('created_at', { ascending: true }).limit(1);
+  if (error) throw new Error(`Could not find a user assigned to this API: ${error.message}`);
+  return data?.[0] ? profileFromRow(data[0]) : null;
+}
 async function sendOut(api, owner, phone, text, extra = {}) {
   if (owner.credits < 1) throw new Error('Out of credits');
-  owner.credits -= 1;
-  try {
+  if (SUPABASE_ENABLED) {
+    const remaining = await chargeStoredCredits(owner.id, 1);
+    if (remaining === null) throw new Error('Out of credits');
+    owner.credits = remaining;
+  } else {
+    owner.credits -= 1;
     await saveUserProfile(owner);
-    const id = api.type === 'sms' ? await sendSms(phone, text, api) : await sendWa(phone, { body: text }, api);
-    rec({ userId: owner.id, apiId: api.id, channel: api.type, phone, dir: 'out', text, status: 'sent', providerId: id, ...extra });
-    log.push({ t: Date.now(), to: phone, ch: api.type, id, st: 'sent', userId: owner.id, apiId: api.id }); return id;
-  } catch (e) { owner.credits += 1; try { await saveUserProfile(owner); } catch (saveError) { console.error(saveError.message); } throw e; }
+  }
+  let id;
+  try { id = api.type === 'sms' ? await sendSms(phone, text, api) : await sendWa(phone, { body: text }, api); }
+  catch (e) {
+    if (SUPABASE_ENABLED) await refundStoredCredits(owner.id, 1);
+    else { owner.credits += 1; await saveUserProfile(owner); }
+    throw e;
+  }
+  await rec({ userId: owner.id, apiId: api.id, channel: api.type, phone, dir: 'out', text, status: 'sent', providerId: id, ...extra });
+  await addLog({ t: Date.now(), to: phone, ch: api.type, id, st: 'sent', userId: owner.id, apiId: api.id });
+  return id;
 }
 async function handleInbound(api, owner, ev) {
-  const k = ckey(owner.id, ev.phone, api.type), first = !msgs.some(m => m.userId === owner.id && m.phone === ev.phone && m.dir === 'in');
-  rec({ userId: owner.id, apiId: api.id, channel: api.type, phone: ev.phone, dir: 'in', text: ev.text, mediaUrl: ev.mediaUrl, providerId: ev.id });
-  log.push({ t: Date.now(), to: ev.phone, ch: api.type, id: ev.id, st: 'inbound', text: ev.text, userId: owner.id, apiId: api.id });
-  routes[ev.phone] = owner.id;
-  const R = await rulesOf(owner.id), conv = convs[k] = convs[k] || {}, text = (ev.text || '').trim(), low = text.toLowerCase();
-  if (STOP.test(text)) { optouts.add(ev.phone); await unsubContact(owner.id, ev.phone); conv.handover = false; if (R.stopReply) await sendOut(api, owner, ev.phone, R.stopReply, { auto: true }); return; }
+  const first = !(await hasInboundMessage(owner.id, ev.phone));
+  await rec({ userId: owner.id, apiId: api.id, channel: api.type, phone: ev.phone, dir: 'in', text: ev.text, mediaUrl: ev.mediaUrl, providerId: ev.id, status: 'received' });
+  await addLog({ t: Date.now(), to: ev.phone, ch: api.type, id: ev.id, st: 'inbound', text: ev.text, userId: owner.id, apiId: api.id });
+  await saveRoute(ev.phone, owner.id);
+  const R = await rulesOf(owner.id), conv = await loadConversation(owner.id, ev.phone, api.type), text = (ev.text || '').trim(), low = text.toLowerCase();
+  if (STOP.test(text)) { await addOptout(ev.phone); await unsubContact(owner.id, ev.phone); conv.handover = false; await saveConversation(owner.id, ev.phone, api.type, conv); if (R.stopReply) await sendOut(api, owner, ev.phone, R.stopReply, { auto: true }); return; }
   if (conv.handover) return;
-  if (words(R.handover?.words).some(w => low.includes(w))) { conv.handover = true; if (R.handover.reply) await sendOut(api, owner, ev.phone, R.handover.reply, { auto: true }); return; }
+  if (words(R.handover?.words).some(w => low.includes(w))) { conv.handover = true; await saveConversation(owner.id, ev.phone, api.type, conv); if (R.handover.reply) await sendOut(api, owner, ev.phone, R.handover.reply, { auto: true }); return; }
   const kw = (R.keywords || []).find(r => words(r.words).some(w => low.includes(w)));
   if (kw) { await sendOut(api, owner, ev.phone, kw.reply, { auto: true }); return; }
   if (first && R.welcome?.on && R.welcome.text) await sendOut(api, owner, ev.phone, R.welcome.text, { auto: true });
 }
 async function ingest(api, ev) {
   const key = `${api.id}:${ev.kind}:${ev.id}${ev.kind === 'status' ? ':' + ev.status : ''}`;
-  if (seen.has(key) || inflight.has(key)) return 'duplicate';
-  inflight.add(key);
+  const claimed = await appendDedupeKey(key);
+  if (!claimed) return 'duplicate';
   try {
     if (ev.kind === 'status') {
-      const m = msgs.find(x => x.providerId === ev.id && x.apiId === api.id);
-      if (m) { if (ev.status === 'failed') { m.status = 'failed'; m.error = ev.error || ''; } else if ((RANK[ev.status] ?? -1) > (RANK[m.status] ?? -1)) m.status = ev.status; }
-      log.push({ t: Date.now(), to: ev.phone || m?.phone || '', ch: api.type, id: ev.id, st: ev.status, err: ev.error, userId: m?.userId, apiId: api.id });
+      const m = await findStoredMessage(api.id, ev.id);
+      if (m) {
+        const status = ev.status === 'failed' || (RANK[ev.status] ?? -1) > (RANK[m.status] ?? -1) ? ev.status : m.status;
+        if (!SUPABASE_ENABLED) { m.status = status; if (ev.status === 'failed') m.error = ev.error || ''; }
+        else await saveMessageStatus(api.id, ev.id, status, ev.status === 'failed' ? ev.error : undefined);
+      }
+      await addLog({ t: Date.now(), to: ev.phone || m?.phone || '', ch: api.type, id: ev.id, st: ev.status, err: ev.error, userId: m?.userId, apiId: api.id });
     } else {
-      const owner = ownerOf(api, ev.phone);
+      const owner = await ownerOf(api, ev.phone);
       if (!owner) throw new Error('No user has this API assigned, so the message could not be routed');
       await handleInbound(api, owner, ev);
     }
-    seen.add(key); return 'ok';
-  } finally { inflight.delete(key); }
+    await saveDedupeKey(key); return 'ok';
+  } catch (error) {
+    await removeDedupeKey(key);
+    throw error;
+  } finally { if (!SUPABASE_ENABLED) inflight.delete(key); }
 }
 
 // ---- webhook receiving: signature checks, event log, duplicate protection, retries ----
 const eq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const pubUrl = req => (E.PUBLIC_URL ? E.PUBLIC_URL.replace(/\/$/, '') : req.protocol + '://' + req.get('host')) + req.originalUrl;
-function logEvent(api, provider, status, extra = {}) {
+async function logEvent(api, provider, status, extra = {}) {
   const e = { id: 'e' + crypto.randomBytes(5).toString('hex'), t: Date.now(), apiId: api?.id, apiName: api?.name, provider, status, attempts: 0, ...extra };
-  events.push(e); if (events.length > 3000) events.splice(0, 300); return e;
+  await saveWebhookEvent(e);
+  if (!SUPABASE_ENABLED && events.length > 3000) events.splice(0, 300);
+  return e;
 }
 const sum = ev => `${ev.kind} ${ev.phone || ''} ${ev.status || String(ev.text || '').slice(0, 40)}`;
 async function runEvents(api, provider, evs) {
   for (const ev of evs) {
-    try { const r = await ingest(api, ev); logEvent(api, provider, r === 'duplicate' ? 'duplicate' : 'ok', { kind: ev.kind, summary: sum(ev) }); }
-    catch (e) { logEvent(api, provider, 'failed', { kind: ev.kind, summary: sum(ev), error: e.message, ev, nextAt: Date.now() + 30000 }); }
+    try { const r = await ingest(api, ev); await logEvent(api, provider, r === 'duplicate' ? 'duplicate' : 'ok', { kind: ev.kind, summary: sum(ev) }); }
+    catch (e) { await logEvent(api, provider, 'failed', { kind: ev.kind, summary: sum(ev), error: e.message, ev, nextAt: Date.now() + 30000 }); }
   }
   persist();
 }
@@ -756,22 +1154,69 @@ async function retryEvent(e) {
   catch (x) { e.error = x.message; e.nextAt = Date.now() + 60000 * 2 ** e.attempts; }
   persist();
 }
-if (!IS_VERCEL) setInterval(async () => { for (const e of events) if (e.status === 'failed' && e.ev && e.attempts < 5 && e.nextAt <= Date.now()) await retryEvent(e); }, 20000);
-const reject = (api, provider, res, why, code) => { logEvent(api, provider, 'rejected', { error: why }); res.sendStatus(code); };
+async function processStoredWebhookEvent() {
+  const { data, error } = await supabaseAdmin.rpc('claim_swiftreach_webhook_event', { p_now: Date.now(), p_lease_ms: 30000 });
+  if (error) throw new Error(`Could not claim webhook event: ${error.message}`);
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) return false;
+  const event = eventFromRow(row);
+  try {
+    const api = apis.find(item => item.id === event.apiId);
+    if (!api) throw new Error('API was removed');
+    const result = await ingest(api, event.ev);
+    event.status = result === 'duplicate' ? 'duplicate' : 'ok';
+    event.error = '';
+    event.nextAt = null;
+  } catch (error) {
+    event.status = 'failed';
+    event.error = error.message;
+    event.nextAt = event.attempts < 5 ? Date.now() + Math.min(60 * 60e3, 60000 * 2 ** event.attempts) : null;
+  }
+  event.leaseToken = null;
+  event.leaseUntil = null;
+  const { data: saved, error: saveError } = await supabaseAdmin.rpc('finish_swiftreach_webhook_event', {
+    p_event_id: event.id, p_token: row.lease_token, p_status: event.status, p_attempts: event.attempts,
+    p_next_at: event.nextAt, p_data: event
+  });
+  if (saveError) throw new Error(`Could not finish webhook event: ${saveError.message}`);
+  if (!saved) throw new Error('Webhook event lease expired before it could be saved');
+  return true;
+}
+async function processSupabaseQueue(deadline) {
+  if (!SUPABASE_ENABLED) throw new Error('Persistent message processing requires Supabase');
+  await refreshSupabaseApis();
+  let jobsProcessed = 0, eventsProcessed = 0;
+  if (Date.now() < deadline && await processStoredWebhookEvent()) eventsProcessed++;
+  while (Date.now() < deadline) {
+    const claim = await claimStoredJob();
+    if (claim) {
+      await processStoredJobClaim(claim, deadline);
+      jobsProcessed++;
+      continue;
+    }
+    if (await processStoredWebhookEvent()) {
+      eventsProcessed++;
+      continue;
+    }
+    break;
+  }
+  return { jobsProcessed, eventsProcessed };
+}
+if (!IS_VERCEL && !SUPABASE_ENABLED) setInterval(async () => { for (const e of events) if (e.status === 'failed' && e.ev && e.attempts < 5 && e.nextAt <= Date.now()) await retryEvent(e); }, 20000);
+const reject = async (api, provider, res, why, code) => { await logEvent(api, provider, 'rejected', { error: why }); res.sendStatus(code); };
 const hookApi = (req, provider) => apis.find(a => a.id === req.params.id && a.provider === (provider || req.params.provider) && a.enabled);
 
-app.get('/webhooks/meta/:id', (req, res) => { // Meta GET verification
+app.get('/webhooks/meta/:id', asyncRoute(async (req, res) => { // Meta GET verification
   const api = hookApi(req, 'meta'); if (!api) return res.sendStatus(404);
   const c = cfgOf(api);
   if (req.query['hub.mode'] === 'subscribe' && c.verifyToken && eq(req.query['hub.verify_token'] || '', c.verifyToken)) return res.status(200).send(String(req.query['hub.challenge']));
-  reject(api, 'meta', res, 'Verify token mismatch', 403);
-});
-app.post('/webhooks/meta/:id', (req, res) => { // Meta events with X-Hub-Signature-256
+  await reject(api, 'meta', res, 'Verify token mismatch', 403);
+}));
+app.post('/webhooks/meta/:id', asyncRoute(async (req, res) => { // Meta events with X-Hub-Signature-256
   const api = hookApi(req, 'meta'); if (!api) return res.sendStatus(404);
   const c = cfgOf(api), want = 'sha256=' + crypto.createHmac('sha256', c.appSecret || '').update(req.rawBody || '').digest('hex');
   if (!c.appSecret) return reject(api, 'meta', res, 'App Secret is not configured on this API', 401);
   if (!eq(req.get('x-hub-signature-256') || '', want)) return reject(api, 'meta', res, 'Invalid signature', 401);
-  res.sendStatus(200);
   const evs = [];
   for (const en of req.body.entry || []) for (const ch of en.changes || []) {
     const v = ch.value || {};
@@ -780,9 +1225,10 @@ app.post('/webhooks/meta/:id', (req, res) => { // Meta events with X-Hub-Signatu
       text: m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || m.image?.caption || m.document?.caption || (m.type && m.type !== 'text' ? `[${m.type}]` : '') });
     for (const s of v.statuses || []) evs.push({ kind: 'status', id: s.id, phone: '+' + s.recipient_id, status: s.status, error: s.errors?.[0]?.title || s.errors?.[0]?.message });
   }
-  runEvents(api, 'meta', evs);
-});
-app.post('/webhooks/twilio/:id', (req, res) => { // Twilio SMS + WhatsApp: inbound and status, X-Twilio-Signature
+  await recordWebhookEvents(api, 'meta', evs);
+  res.sendStatus(200);
+}));
+app.post('/webhooks/twilio/:id', asyncRoute(async (req, res) => { // Twilio SMS + WhatsApp: inbound and status, X-Twilio-Signature
   const api = hookApi(req, 'twilio'); if (!api) return res.sendStatus(404);
   const c = cfgOf(api), b = req.body || {};
   const want = crypto.createHmac('sha1', c.authToken || '').update(pubUrl(req) + Object.keys(b).sort().map(k => k + b[k]).join('')).digest('base64');
@@ -791,58 +1237,85 @@ app.post('/webhooks/twilio/:id', (req, res) => { // Twilio SMS + WhatsApp: inbou
   const ev = b.MessageStatus && b.Body === undefined
     ? { kind: 'status', id: b.MessageSid, phone: norm(b.To), status: MAP[b.MessageStatus] || 'sent', error: b.ErrorMessage || (b.ErrorCode ? 'Error ' + b.ErrorCode : '') }
     : { kind: 'message', id: b.MessageSid, phone: norm(b.From), text: b.Body || '', mediaUrl: b.MediaUrl0 };
-  res.type('text/xml').send('<Response/>'); runEvents(api, 'twilio', [ev]);
-});
-app.all('/webhooks/vonage/:id', (req, res) => { // Vonage inbound SMS + delivery receipts (token in URL)
+  await recordWebhookEvents(api, 'twilio', [ev]);
+  res.type('text/xml').send('<Response/>');
+}));
+app.all('/webhooks/vonage/:id', asyncRoute(async (req, res) => { // Vonage inbound SMS + delivery receipts (token in URL)
   const api = hookApi(req, 'vonage'); if (!api) return res.sendStatus(404);
   const c = cfgOf(api), p = { ...req.query, ...req.body };
   if (!c.webhookSecret || !eq(req.query.token || '', c.webhookSecret)) return reject(api, 'vonage', res, 'Invalid webhook token', 401);
-  res.sendStatus(200);
   const MAP = { delivered: 'delivered', accepted: 'sent', buffered: 'sent', failed: 'failed', rejected: 'failed', expired: 'failed', undeliverable: 'failed' };
   const ev = p.text === undefined && p.status
     ? { kind: 'status', id: p.messageId, phone: '+' + (p.msisdn || ''), status: MAP[p.status] || 'sent', error: p['err-code'] && p['err-code'] !== '0' ? 'Error ' + p['err-code'] : '' }
     : { kind: 'message', id: p.messageId, phone: '+' + (p.msisdn || ''), text: p.text || '' };
-  if (ev.id) runEvents(api, 'vonage', [ev]);
-});
-app.post('/webhooks/custom/:id', (req, res) => { // any third-party provider, mapped by the admin
+  if (ev.id) await recordWebhookEvents(api, 'vonage', [ev]);
+  res.sendStatus(200);
+}));
+app.post('/webhooks/custom/:id', asyncRoute(async (req, res) => { // any third-party provider, mapped by the admin
   const api = hookApi(req, 'custom'); if (!api) return res.sendStatus(404);
   const c = cfgOf(api);
   if (!c.webhookSecret || !eq(req.get('x-webhook-secret') || req.query.token || '', c.webhookSecret)) return reject(api, 'custom', res, 'Invalid webhook secret', 401);
-  res.sendStatus(200);
   const b = req.body || {}, raw = String(getPath(b, c.inFromPath) ?? ''), from = raw && !raw.startsWith('+') ? '+' + norm(raw) : norm(raw);
   const id = String(getPath(b, c.inIdPath) || crypto.createHash('sha1').update(req.rawBody || '').digest('hex')), st = c.inStatusPath ? getPath(b, c.inStatusPath) : '';
   const MAP = { delivered: 'delivered', read: 'read', sent: 'sent', failed: 'failed', undelivered: 'failed' };
-  runEvents(api, 'custom', [st ? { kind: 'status', id, phone: from, status: MAP[String(st).toLowerCase()] || 'sent' } : { kind: 'message', id, phone: from, text: String(getPath(b, c.inTextPath) ?? '') }]);
-});
+  await recordWebhookEvents(api, 'custom', [st ? { kind: 'status', id, phone: from, status: MAP[String(st).toLowerCase()] || 'sent' } : { kind: 'message', id, phone: from, text: String(getPath(b, c.inTextPath) ?? '') }]);
+  res.sendStatus(200);
+}));
 
 // ---- unified inbox and automation rules (per user) ----
-app.get('/api/inbox', auth, (req, res) => {
-  const mine = msgs.filter(x => x.userId === req.user.id), m = new Map();
+app.get('/api/inbox', auth, asyncRoute(async (req, res) => {
+  let mine = msgs.filter(message => message.userId === req.user.id);
+  let convEntries = Object.entries(convs);
+  if (SUPABASE_ENABLED) {
+    const [{ data: messageRows, error: messageError }, { data: conversationRows, error: conversationError }] = await Promise.all([
+      supabaseAdmin.from('swiftreach_messages').select('*').eq('user_id', req.user.id).order('ts', { ascending: false }).limit(5000),
+      supabaseAdmin.from('swiftreach_conversations').select('phone,channel,handover,read_ts').eq('user_id', req.user.id)
+    ]);
+    if (messageError) return res.status(503).json({ error: `Could not load inbox messages: ${messageError.message}` });
+    if (conversationError) return res.status(503).json({ error: `Could not load inbox state: ${conversationError.message}` });
+    mine = (messageRows || []).map(messageFromRow);
+    convEntries = (conversationRows || []).map(row => [ckey(req.user.id, row.phone, row.channel), { handover: row.handover, readTs: Number(row.read_ts) || 0 }]);
+  }
+  const conversationMap = new Map(convEntries);
+  const m = new Map();
   for (const x of mine) {
     const k = x.phone + '|' + x.channel;
-    const meta = convs[ckey(req.user.id, x.phone, x.channel)] || {}, c = m.get(k) || { phone: x.phone, channel: x.channel, unread: 0 };
+    const meta = conversationMap.get(ckey(req.user.id, x.phone, x.channel)) || {}, c = m.get(k) || { phone: x.phone, channel: x.channel, unread: 0 };
     c.last = x.text || '[media]'; c.ts = x.ts; c.handover = !!meta.handover; if (x.dir === 'in' && x.ts > (meta.readTs || 0)) c.unread++; m.set(k, c);
   }
   res.json([...m.values()].sort((a, b) => b.ts - a.ts));
-});
-app.get('/api/inbox/thread', auth, (req, res) => {
-  const { phone, channel } = req.query, k = ckey(req.user.id, phone, channel), meta = convs[k] = convs[k] || {}; meta.readTs = Date.now();
-  res.json({ messages: msgs.filter(x => x.userId === req.user.id && x.phone === phone && x.channel === channel).slice(-200), handover: !!meta.handover });
-});
-app.post('/api/inbox/reply', auth, async (req, res) => {
+}));
+app.get('/api/inbox/thread', auth, asyncRoute(async (req, res) => {
+  const { phone, channel } = req.query;
+  if (!E164.test(norm(phone)) || !['sms', 'whatsapp'].includes(channel)) return res.status(400).json({ error: 'Choose a valid conversation' });
+  const p = norm(phone), meta = await loadConversation(req.user.id, p, channel);
+  meta.readTs = Date.now();
+  await saveConversation(req.user.id, p, channel, meta);
+  if (!SUPABASE_ENABLED) return res.json({ messages: msgs.filter(message => message.userId === req.user.id && message.phone === p && message.channel === channel).slice(-200), handover: !!meta.handover });
+  const { data, error } = await supabaseAdmin.from('swiftreach_messages').select('*')
+    .eq('user_id', req.user.id).eq('phone', p).eq('channel', channel).order('ts', { ascending: false }).limit(200);
+  if (error) return res.status(503).json({ error: `Could not load conversation: ${error.message}` });
+  res.json({ messages: (data || []).map(messageFromRow).reverse(), handover: !!meta.handover });
+}));
+app.post('/api/inbox/reply', auth, asyncRoute(async (req, res) => {
   const { phone, channel, text } = req.body || {}, p = norm(phone), ch = channel === 'whatsapp' ? 'whatsapp' : 'sms';
   if (!E164.test(p) || !String(text || '').trim()) return res.status(400).json({ error: 'Enter a message' });
-  if (optouts.has(p)) return res.status(400).json({ error: 'This contact has opted out' });
-  if (!msgs.some(x => x.userId === req.user.id && x.phone === p && x.dir === 'in')) return res.status(403).json({ error: 'You can only reply to people who messaged you' });
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
+  if (await isOptedOut(p)) return res.status(400).json({ error: 'This contact has opted out' });
+  if (!(await hasInboundMessage(req.user.id, p))) return res.status(403).json({ error: 'You can only reply to people who messaged you' });
   const a = mineOf(req.user, ch)[0];
   if (!a) return res.status(400).json({ error: 'No API of that type is assigned to your account' });
   try { await sendOut(a, req.user, p, String(text).slice(0, 4000), { agent: true }); persist(); res.json({ ok: true, credits: req.user.credits }); }
   catch (e) { res.status(502).json({ error: e.message }); }
-});
-app.post('/api/inbox/conv', auth, (req, res) => {
-  const { phone, channel, handover } = req.body || {}, k = ckey(req.user.id, phone, channel === 'whatsapp' ? 'whatsapp' : 'sms');
-  convs[k] = convs[k] || {}; if (typeof handover === 'boolean') convs[k].handover = handover; persist(); res.json({ ok: true });
-});
+}));
+app.post('/api/inbox/conv', auth, asyncRoute(async (req, res) => {
+  const { phone, channel, handover } = req.body || {}, p = norm(phone), ch = channel === 'whatsapp' ? 'whatsapp' : 'sms';
+  if (!E164.test(p)) return res.status(400).json({ error: 'Enter a valid phone number' });
+  const state = await loadConversation(req.user.id, p, ch);
+  if (typeof handover === 'boolean') state.handover = handover;
+  await saveConversation(req.user.id, p, ch, state);
+  persist(); res.json({ ok: true });
+}));
 app.get('/api/rules', auth, asyncRoute(async (req, res) => res.json(await rulesOf(req.user.id))));
 app.put('/api/rules', auth, asyncRoute(async (req, res) => {
   const b = req.body || {}, t = (v, n) => String(v || '').slice(0, n);
@@ -857,20 +1330,52 @@ app.put('/api/rules', auth, asyncRoute(async (req, res) => {
 
 // ---- admin API: platform and account management ----
 app.use('/api/admin', (req, res, next) => {
-  if (req.method !== 'GET') res.on('finish', () => { if (req.user) { audits.push({ t: Date.now(), actor: req.user.email, method: req.method, path: req.originalUrl.split('?')[0], status: res.statusCode }); if (audits.length > 5000) audits.splice(0, 500); persist(); } });
+  if (req.method !== 'GET') {
+    if (SUPABASE_ENABLED) {
+      const sendJson = res.json.bind(res);
+      let auditPending = false;
+      res.json = body => {
+        if (!req.user || auditPending) return sendJson(body);
+        auditPending = true;
+        const entry = { t: Date.now(), actor: req.user.email, method: req.method,
+          path: req.originalUrl.split('?')[0], status: res.statusCode };
+        addAudit(entry).then(() => sendJson(body), error => {
+          console.error(error.message);
+          res.status(503);
+          sendJson({ error: 'The operation completed, but its audit record could not be saved.' });
+        });
+        return res;
+      };
+    } else res.on('finish', () => {
+      if (req.user) {
+        audits.push({ t: Date.now(), actor: req.user.email, method: req.method, path: req.originalUrl.split('?')[0], status: res.statusCode });
+        if (audits.length > 5000) audits.splice(0, 500);
+        persist();
+      }
+    });
+  }
   next();
 });
 const count = (f) => log.filter(f).length;
-app.get('/api/admin/stats', adminOnly, (_q, res) => {
+app.get('/api/admin/stats', adminOnly, asyncRoute(async (_q, res) => {
+  if (SUPABASE_ENABLED) {
+    const { data, error } = await supabaseAdmin.rpc('swiftreach_admin_stats');
+    if (error) return res.status(503).json({ error: `Could not load platform statistics: ${error.message}` });
+    return res.json(data);
+  }
   const us = users.filter(u => u.role === 'user');
   res.json({ users: us.length, active: us.filter(u => u.status === 'active').length, credits: us.reduce((a, u) => a + u.credits, 0), optouts: optouts.size,
     sent: count(l => l.st === 'sent'), failed: count(l => l.st === 'failed'), delivered: count(l => l.st === 'delivered' || l.st === 'read'), replies: count(l => l.st === 'inbound'),
     sms: count(l => l.st === 'sent' && l.ch === 'sms'), whatsapp: count(l => l.st === 'sent' && l.ch === 'whatsapp'),
     perUser: us.map(u => ({ email: u.email, sent: count(l => l.userId === u.id && l.st === 'sent'), failed: count(l => l.userId === u.id && l.st === 'failed') })) });
-});
+}));
 app.get('/api/admin/users', adminOnly, asyncRoute(async (_q, res) => {
   if (SUPABASE_ENABLED) await refreshSupabaseUsers();
-  res.json(users.map(u => ({ ...pub(u), sent: count(l => l.userId === u.id && l.st === 'sent') })));
+  if (!SUPABASE_ENABLED) return res.json(users.map(u => ({ ...pub(u), sent: count(l => l.userId === u.id && l.st === 'sent') })));
+  const { data: sentRows, error } = await supabaseAdmin.rpc('swiftreach_user_sent_counts');
+  if (error) return res.status(503).json({ error: `Could not load user message counts: ${error.message}` });
+  const sentCounts = sentRows || {};
+  res.json(users.map(user => ({ ...pub(user), sent: Number(sentCounts[user.id]) || 0 })));
 }));
 app.post('/api/admin/users', adminOnly, asyncRoute(async (req, res) => {
   const { email = '', password = '', role = 'user', credits = 0 } = req.body || {};
@@ -936,16 +1441,29 @@ app.delete('/api/admin/users/:id', adminOnly, asyncRoute(async (req, res) => {
   try { fs.unlinkSync(rulesFile(req.params.id)); } catch {}
   persist(); res.json({ ok: true });
 }));
-app.get('/api/admin/log', adminOnly, (_q, res) => res.json(log.slice(-300).reverse().map(l => ({ ...l, user: users.find(u => u.id === l.userId)?.email || '' }))));
-app.get('/api/admin/optouts', adminOnly, (_q, res) => res.json([...optouts]));
-app.post('/api/admin/optouts', adminOnly, (req, res) => { const p = norm(req.body?.phone); if (!E164.test(p)) return res.status(400).json({ error: 'Use +14155550132 format' }); optouts.add(p); persist(); res.json({ ok: true }); });
-app.delete('/api/admin/optouts/:p', adminOnly, (req, res) => { optouts.delete(norm(req.params.p)); persist(); res.json({ ok: true }); });
+app.get('/api/admin/log', adminOnly, asyncRoute(async (_q, res) => {
+  if (!SUPABASE_ENABLED) return res.json(log.slice(-300).reverse().map(entry => ({ ...entry, user: users.find(user => user.id === entry.userId)?.email || '' })));
+  const { data, error } = await supabaseAdmin.from('swiftreach_logs').select('data,user_id')
+    .order('t', { ascending: false }).limit(300);
+  if (error) return res.status(503).json({ error: `Could not load activity: ${error.message}` });
+  res.json((data || []).map(row => ({ ...row.data, user: users.find(user => user.id === row.user_id)?.email || '' })));
+}));
+app.get('/api/admin/optouts', adminOnly, asyncRoute(async (_q, res) => {
+  if (!SUPABASE_ENABLED) return res.json([...optouts]);
+  const { data, error } = await supabaseAdmin.from('swiftreach_optouts').select('phone').order('created_at', { ascending: false });
+  if (error) return res.status(503).json({ error: `Could not load opt-outs: ${error.message}` });
+  res.json((data || []).map(row => row.phone));
+}));
+app.post('/api/admin/optouts', adminOnly, asyncRoute(async (req, res) => { const p = norm(req.body?.phone); if (!E164.test(p)) return res.status(400).json({ error: 'Use +14155550132 format' }); await addOptout(p); persist(); res.json({ ok: true }); }));
+app.delete('/api/admin/optouts/:p', adminOnly, asyncRoute(async (req, res) => { await removeOptout(norm(req.params.p)); persist(); res.json({ ok: true }); }));
 app.get('/api/admin/settings', adminOnly, (_q, res) => res.json(settings));
-app.put('/api/admin/settings', adminOnly, (req, res) => {
+app.put('/api/admin/settings', adminOnly, asyncRoute(async (req, res) => {
   const b = req.body || {};
   settings.signupOpen = !!b.signupOpen; settings.defaultCredits = Math.max(0, Number(b.defaultCredits) || 0);
-  settings.ratePerSec = Math.min(50, Math.max(1, Number(b.ratePerSec) || 5)); settings.banner = String(b.banner || '').slice(0, 300); persist(); res.json(settings);
-});
+  settings.ratePerSec = Math.min(50, Math.max(1, Number(b.ratePerSec) || 5)); settings.banner = String(b.banner || '').slice(0, 300);
+  if (SUPABASE_ENABLED) await saveSupabaseSettings();
+  persist(); res.json(settings);
+}));
 app.get('/api/admin/api-schema', adminOnly, (_q, res) => res.json(SCHEMA));
 app.get('/api/admin/apis', adminOnly, asyncRoute(async (_q, res) => {
   if (SUPABASE_ENABLED) {
@@ -1005,22 +1523,40 @@ app.delete('/api/admin/apis/:id', adminOnly, asyncRoute(async (req, res) => {
   if (!SUPABASE_ENABLED) persist();
   res.json({ ok: true });
 }));
-app.post('/api/admin/apis/:id/test', adminOnly, async (req, res) => {
+app.post('/api/admin/apis/:id/test', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) await refreshSupabaseApis();
   const a = apis.find(x => x.id === req.params.id); if (!a) return res.status(404).json({ error: 'Not found' });
   const p = norm(req.body?.to); if (!E164.test(p)) return res.status(400).json({ error: 'Use +14155550132 format' });
-  if (optouts.has(p)) return res.status(400).json({ error: 'That number has opted out' });
+  if (await isOptedOut(p)) return res.status(400).json({ error: 'That number has opted out' });
   try {
     const body = 'SwiftReach API test';
     const id = a.type === 'sms' ? await sendSms(p, body, a) : await sendWa(p, { body }, a);
-    log.push({ t: Date.now(), to: p, ch: a.type, id, st: 'test', userId: req.user.id }); persist(); res.json({ ok: true, id });
+    await saveRoute(p, req.user.id); await addLog({ t: Date.now(), to: p, ch: a.type, id, st: 'test', userId: req.user.id }); persist(); res.json({ ok: true, id });
   } catch (e) { res.status(502).json({ error: e.message }); }
-});
-app.get('/api/admin/events', adminOnly, (_q, res) => res.json(events.slice(-300).reverse().map(({ ev, ...e }) => ({ ...e, retryable: !!ev && e.status === 'failed' }))));
-app.post('/api/admin/events/:id/retry', adminOnly, async (req, res) => {
+}));
+app.get('/api/admin/events', adminOnly, asyncRoute(async (_q, res) => {
+  const list = await listWebhookEvents(300);
+  res.json(list.map(({ ev, ...event }) => ({ ...event, retryable: !!ev && event.status === 'failed' })));
+}));
+app.post('/api/admin/events/:id/retry', adminOnly, asyncRoute(async (req, res) => {
+  if (SUPABASE_ENABLED) {
+    const { data, error } = await supabaseAdmin.rpc('retry_swiftreach_webhook_event', {
+      p_event_id: req.params.id, p_now: Date.now()
+    });
+    if (error) return res.status(503).json({ error: `Could not retry webhook event: ${error.message}` });
+    if (!data) return res.status(409).json({ error: 'The event is missing, not retryable, or currently being processed' });
+    return res.json({ status: 'queued' });
+  }
   const e = events.find(x => x.id === req.params.id); if (!e || !e.ev) return res.status(404).json({ error: 'Nothing to retry' });
   await retryEvent(e); res.json({ status: e.status, error: e.error });
-});
-app.get('/api/admin/audit', adminOnly, (_q, res) => res.json(audits.slice(-300).reverse()));
+}));
+app.get('/api/admin/audit', adminOnly, asyncRoute(async (_q, res) => {
+  if (!SUPABASE_ENABLED) return res.json(audits.slice(-300).reverse());
+  const { data, error } = await supabaseAdmin.from('swiftreach_audit').select('t,actor,method,path,status')
+    .order('t', { ascending: false }).limit(300);
+  if (error) return res.status(503).json({ error: `Could not load the admin audit log: ${error.message}` });
+  res.json(data || []);
+}));
 async function checkApi(a) {
   const c = cfgOf(a), get = async (url, h = {}) => { const r = await fetch(url, { headers: h }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.message || j.error?.message || 'HTTP ' + r.status); return j; };
   if (a.provider === 'zernio') {
@@ -1080,14 +1616,26 @@ app.use((error, _req, res, next) => {
 async function startServer() {
   if (SUPABASE_ENABLED) {
     await refreshSupabaseUsers();
-    console.log('Supabase authentication and user-data storage enabled');
+    await refreshSupabaseSettings();
+    await refreshSupabaseApis();
+    console.log('Supabase storage and durable queue worker enabled');
+    let workerRunning = false;
+    setInterval(async () => {
+      if (workerRunning) return;
+      workerRunning = true;
+      try { await processSupabaseQueue(Date.now() + 7000); }
+      catch (error) { console.error('Supabase queue worker failed:', error.message); }
+      finally { workerRunning = false; }
+    }, 10000);
   } else console.warn('Supabase is not configured; using local JSON authentication and user-data storage');
-  for (const job of jobs.values()) if (job.status === 'running') runJob(job);
-  setInterval(() => {
-    for (const job of jobs.values()) if (job.status === 'scheduled' && job.sendAt <= Date.now()) {
-      job.status = 'running'; persist(); runJob(job);
-    }
-  }, 10000);
+  if (!SUPABASE_ENABLED) {
+    for (const job of jobs.values()) if (job.status === 'running') runJob(job);
+    setInterval(() => {
+      for (const job of jobs.values()) if (job.status === 'scheduled' && job.sendAt <= Date.now()) {
+        job.status = 'running'; persist(); runJob(job);
+      }
+    }, 10000);
+  }
   app.listen(E.PORT || 3000, () => console.log('SwiftReach running on port ' + (E.PORT || 3000)));
 }
 export default app;

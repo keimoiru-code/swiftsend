@@ -5,16 +5,24 @@ Node 18+, `npm install`, copy `.env.example` to `.env`, set SESSION_SECRET and P
 User panel: `https://msgpro.online/`. Admin panel: `https://msgpro.online/admin.html`.
 Existing data in `data/` is kept on upgrade. New files are created automatically.
 
-## Deploy to Vercel Hobby (authentication first)
+## Deploy to Vercel Hobby with Supabase
 
 The Express app is exported from `server.js` for Vercel's Node.js function runtime. No Render service or rewrite configuration is used.
 
 1. In Vercel, import this GitHub repository, or update the existing Vercel project connected to it. Set **Framework Preset** to **Express** under Project Settings > Build and Deployment, keep the root directory at the repository root, and do not override the output directory. If the domain is already attached to the existing project, update that project rather than creating a second project for the same domain.
-2. In Vercel project settings > Environment Variables, add `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `SESSION_SECRET` (unique random text, at least 32 characters), and `PUBLIC_URL` (the exact HTTPS origin assigned to the project, such as `https://www.msgpro.online`). Keep `SUPABASE_SECRET_KEY` server-only; never commit it or put it in browser variables. Vercel sets `NODE_ENV=production`.
-3. Use the existing Supabase project with the app's tables and administrator profile. Run both SQL files in `supabase/migrations/` in order in its SQL Editor before deploying.
+2. In the existing Supabase project, run all three SQL files in `supabase/migrations/` in filename order before deploying. This creates the user, encrypted API-registry, message/inbox, webhook, and durable queue storage, and the RPCs used for credit reservation and worker leases.
+3. In Vercel project settings > Environment Variables, add `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `SESSION_SECRET` (unique random text, at least 32 characters), `PUBLIC_URL` (the exact HTTPS origin assigned to the project, such as `https://msgpro.online`), and `SWIFTREACH_WORKER_SECRET` (unique random text, at least 32 characters). Keep `SUPABASE_SECRET_KEY` and `SWIFTREACH_WORKER_SECRET` server-only; never commit either or put them in browser variables. Vercel sets `NODE_ENV=production`.
 4. Deploy from Vercel, or push to the connected GitHub branch to trigger deployment. Check `/healthz` for `{"ok":true}` and `/api/auth/config` for `"supabase":true`. Then test regular user signup/sign-in and the existing administrator sign-in.
+5. Configure the Supabase scheduled worker once, in the Supabase SQL Editor. Replace the first URL with the production origin and the second value with the exact `SWIFTREACH_WORKER_SECRET` set in Vercel. These values are stored in Supabase Vault, not in this repository:
+   ```sql
+   select vault.create_secret('https://msgpro.online/api/internal/process-queue', 'swiftreach_worker_url');
+   select vault.create_secret('PASTE_THE_SAME_WORKER_SECRET_AS_VERCEL', 'swiftreach_worker_secret');
+   select cron.schedule('swiftreach-worker', '* * * * *',
+     'select public.invoke_swiftreach_worker();');
+   ```
+   Confirm it is installed with `select jobname, schedule, active from cron.job where jobname = 'swiftreach-worker';`. The worker runs once per minute and processes work in short batches; a newly queued or scheduled job may therefore take up to about a minute to start.
 
-On Vercel, Supabase Auth, profiles, user state/rules, and the encrypted provider API registry are persistent. Admins can add, edit, list, check connections for, and refresh approved WhatsApp templates for configured SMS and WhatsApp providers. Admins can assign multiple APIs to one user or add APIs to several users at once; users can choose among their assigned active APIs when composing messages. Message history, inbox, opt-outs, webhooks, and scheduled jobs still need persistent storage or a long-running worker; send/test and related messaging routes remain unavailable on Vercel Hobby.
+With the operational migration applied and the Supabase worker scheduled, Supabase Auth, profiles, user state/rules, the encrypted provider API registry, message history, inbox, opt-outs, webhooks, and durable scheduled jobs persist across Vercel invocations. Admins can add, edit, list, check connections for, and refresh approved WhatsApp templates for configured SMS and WhatsApp providers. Admins can assign multiple APIs to one user or add APIs to several users at once; users can choose among their assigned active APIs when composing messages. The worker endpoint requires the server-only secret and processes durable jobs and webhook retries.
 
 ## Supabase authentication and user data (optional)
 
@@ -22,7 +30,7 @@ The app uses local JSON authentication and user storage if all three Supabase va
 
 This project is Express, not Next.js: use `.env` and the variable names below. Map `NEXT_PUBLIC_SUPABASE_URL` to `SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` to `SUPABASE_PUBLISHABLE_KEY`. The app also requires the server-only `SUPABASE_SECRET_KEY` for admin operations. Do not add Next.js `page.tsx`, `@supabase/ssr`, or middleware files; this app uses its existing server-side refresh-token flow.
 
-1. Create a Supabase project and run both migrations in `supabase/migrations/` in the Supabase SQL Editor, in filename order.
+1. Create a Supabase project and run all three migrations in `supabase/migrations/` in the Supabase SQL Editor, in filename order.
 2. Create the first account in Supabase Authentication > Users. In the SQL Editor, promote that account to the administrator role:
    ```sql
    update public.profiles
@@ -32,7 +40,7 @@ This project is Express, not Next.js: use `.env` and the variable names below. M
 3. Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`, then set `SUPABASE_SECRET_KEY` from the Supabase dashboard directly in your local `.env`; do not share or commit the secret. Legacy `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` names are also accepted.
 4. Restart the server. It checks Supabase profile access at startup and logs whether Supabase or local mode is active. Admin-created accounts are confirmed by the server; public signup follows the project's email-confirmation setting. Configure SMTP in Supabase if production email confirmation is enabled.
 
-With Supabase enabled, the server stores per-user profiles, app state, automation rules, and the provider API registry in Postgres. Provider credentials in `platform_apis.cfg` are encrypted with `SESSION_SECRET` before storage; only the server-side service role can access the table. Operational message/job/webhook logs remain in the existing server-side store. Existing local accounts and state files are retained but are not automatically imported into Supabase; back them up before switching modes, then create Supabase accounts and reassign APIs from the admin panel.
+With Supabase enabled, the server stores per-user profiles, app state, automation rules, provider API registry, operational message/job/webhook data, and audit records in Postgres. Provider credentials in `platform_apis.cfg` are encrypted with `SESSION_SECRET` before storage; only the server-side service role can access the table. On a long-running host, the server also runs a queue worker; on Vercel, configure the Vault secrets and cron schedule described above. Existing local accounts and state files are retained but are not automatically imported into Supabase; back them up before switching modes, then create Supabase accounts and reassign APIs from the admin panel.
 
 ## 1. Add providers (admin panel, SMS APIs / WhatsApp APIs pages)
 Add as many as you need: Meta WhatsApp Cloud, Twilio (SMS + WhatsApp), Vonage, Infobip, Textbelt, or Custom HTTP.
@@ -56,4 +64,4 @@ Infobip and Textbelt are send-only in this version.
 
 ## Local production deployment
 
-For a long-running non-Vercel host, use Node 18+ with HTTPS and a persistent disk mounted at the app's `data/` directory. Install with `npm ci` and start with `npm start`. Set `NODE_ENV=production`, `PUBLIC_URL` to the exact public HTTPS origin, and a unique `SESSION_SECRET` of at least 32 characters. Configure all three Supabase variables from [.env.example](./.env.example) and apply the [database migration](./supabase/migrations/20261208000000_user_auth_and_data.sql). Never upload `.env` or local `data/` to GitHub.
+For a long-running non-Vercel host, use Node 18+ with HTTPS and a persistent disk mounted at the app's `data/` directory. Install with `npm ci` and start with `npm start`. Set `NODE_ENV=production`, `PUBLIC_URL` to the exact public HTTPS origin, and a unique `SESSION_SECRET` of at least 32 characters. Configure all three Supabase variables from [.env.example](./.env.example) and apply all three database migrations in filename order. Never upload `.env` or local `data/` to GitHub.
